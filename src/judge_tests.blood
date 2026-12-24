@@ -122,6 +122,7 @@ test "a slow log is judged on how often, and claims no share" {
     let v = slow_log_run(23, 10800000)
     assert v.solo_lente && v.quota_pct is .None
     assert v.motivo == "23 volte lenta in 10 minuti, in media 10,8 s"
+    assert (v.consiglio ?? "").contains("comando")
 }
 
 test "a redis that asks for a password is noted, not shown as broken" {

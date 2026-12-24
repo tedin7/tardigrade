@@ -17,10 +17,12 @@ pub fn read_redis(body: str, status: i64, memory: SourceMemory, now: i64, spec: 
     let next = memory.clone()
     next.at = now
     let window = window_of(memory, now).to_u64()
+    let measures = query_measures(move sums, spec.ignore)
+    for m in mut measures { m.command = true }
     Reading {
         note: .Some("solo i comandi nel registro dei lenti di redis"),
         window_s: .Some(window),
-        measures: of_slow_log(query_measures(move sums, spec.ignore), window),
+        measures: of_slow_log(measures, window),
         memory: next,
     }
 }

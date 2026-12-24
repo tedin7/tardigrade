@@ -120,7 +120,13 @@ priv fn judge_connections(m: Measure, t: Thresholds) -> (State, str) {
 
 priv fn advice_for(m: Measure) -> str {
     match m.genre {
-        .Query => if m.plan.contains("COLLSCAN") { "manca un indice: la raccolta viene letta tutta" } else { "guardare il piano della query" },
+        .Query => if m.command {
+            "guardare il comando: quante chiavi o elementi tocca"
+        } else if m.plan.contains("COLLSCAN") {
+            "manca un indice: la raccolta viene letta tutta"
+        } else {
+            "guardare il piano della query"
+        },
         .Endpoint => "guardare cosa fa la pagina sul server: query e chiamate esterne",
         .Connections => "cercare connessioni lasciate aperte o alzare il massimo",
         .Statistics => "eseguire ANALYZE sulla tabella",

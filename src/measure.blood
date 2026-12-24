@@ -32,6 +32,8 @@ pub struct Measure {
     plan: str = ""
     /// A table nobody ever analyzed.
     never_analyzed: bool = false
+    /// A command of a key store: it has no plan to look at.
+    command: bool = false
     /// The source logs only operations that were already slow: `calls` and `mean_ms` count those alone.
     slow_only: bool = false
     window_s: u64 = 0
