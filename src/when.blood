@@ -1,0 +1,75 @@
+//! Instants as seconds since 1970, UTC.
+namespace tardigrade
+
+/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm).
+priv fn days_of(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y.div_floor(400)
+    let yoe = y - era * 400
+    let shifted = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * shifted + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// `2026-12-25T00:10:00Z`.
+pub fn stamp(epoch: i64) -> str {
+    let day = std.time.civil_from_days(std.num.clamp(epoch.div_floor(86400), 0, 100_000))
+    let second = epoch - epoch.div_floor(86400) * 86400
+    "${std.time.format_date(day)}T${two(second / 3600)}:${two((second / 60) % 60)}:${two(second % 60)}Z"
+}
+
+priv fn two(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+/// The instant a log line writes, in ISO 8601 (`2026-12-25T00:04:43+01:00`) or in the form of
+/// nginx's `$time_local` (`25/Dec/2026:00:04:43 +0100`).
+pub fn log_instant(text: str) -> Option<i64> {
+    let b: [u8] = text
+    if b.len >= 19 && b[4] == '-' && b[10] == 'T' {
+        let month = number(b, 5, 2)
+        return instant(number(b, 0, 4), month, number(b, 8, 2), b, 11, zone(b, 19))
+    }
+    if b.len >= 20 && b[2] == '/' && b[6] == '/' && b[11] == ':' {
+        return instant(number(b, 7, 4), month_of(text[3..6]), number(b, 0, 2), b, 12, zone(b, 20))
+    }
+    .None
+}
+
+priv fn instant(year: i64, month: i64, day: i64, b: [u8], clock: u64, offset: i64) -> Option<i64> {
+    if year < 1970 || month < 1 || month > 12 || day < 1 || clock + 8 > b.len { return .None }
+    let seconds = number(b, clock, 2) * 3600 + number(b, clock + 3, 2) * 60 + number(b, clock + 6, 2)
+    .Some(days_of(year, month, day) * 86400 + seconds - offset)
+}
+
+priv fn number(b: [u8], from: u64, len: u64) -> i64 {
+    let n: i64 = 0
+    if from + len > b.len { return -1 }
+    for i in from..from + len {
+        if !is_digit(b[i]) { return -1 }
+        n = n * 10 + (b[i] - '0').to_i64()
+    }
+    n
+}
+
+priv fn month_of(name: str) -> i64 {
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..months.len() {
+        if months[i] == name { return i.to_i64() + 1 }
+    }
+    0
+}
+
+/// Seconds east of UTC written at `at` or after the fraction there: `Z`, `+01:00`, `+0100`.
+priv fn zone(b: [u8], from: u64) -> i64 {
+    let at = from
+    while at < b.len && b[at] != '+' && b[at] != '-' { at += 1 }
+    if at >= b.len { return 0 }
+    let colon = at + 3 < b.len && b[at + 3] == ':'
+    let hours = number(b, at + 1, 2)
+    let minutes = number(b, if colon { at + 4 } else { at + 3 }, 2)
+    if hours < 0 || minutes < 0 { return 0 }
+    let offset = hours * 3600 + minutes * 60
+    if b[at] == '-' { 0 - offset } else { offset }
+}

@@ -1,0 +1,60 @@
+//! Redis: new entries of the slow log, as command and key pattern.
+namespace tardigrade
+
+/// Exit status the script gives for a server that asks for a password.
+const NEEDS_PASSWORD: i64 = 6
+
+pub fn read_redis(body: str, status: i64, memory: SourceMemory, now: i64, spec: SourceSpec) -> Reading {
+    // The server is up and no login is tried: said in a note, not raised as a failure.
+    if status == NEEDS_PASSWORD {
+        return Reading { note: .Some("non letto: redis chiede la password"), unread: true, memory: memory.clone() }
+    }
+    if status != 0 { return failed(memory, status_text(status, "redis")) }
+    let since = now - window_of(memory, now)
+    let sums = Sums.new()
+    let read = try slow_entries(body.trim(), since, mut sums)
+    if read is .Err(_) { return failed(memory, "risposta di SLOWLOG illeggibile") }
+    let next = memory.clone()
+    next.at = now
+    let window = window_of(memory, now).to_u64()
+    Reading {
+        note: .Some("solo i comandi nel registro dei lenti di redis"),
+        window_s: .Some(window),
+        measures: of_slow_log(query_measures(move sums, spec.ignore), window),
+        memory: next,
+    }
+}
+
+/// `[[id, seconds, microseconds, [word, ...], client, name], ...]`
+priv fn slow_entries(text: str, since: i64, mut sums: Sums) fails { std.json.Bad } {
+    let all = std.json.Cursor.new(text)
+    while all.next_elem()? is .Some(entry) {
+        let at = entry.index(1)?.as_i64()?
+        if at <= since { continue }
+        let ms = entry.index(2)?.as_f64()? / 1000.0
+        let words: Vec<str> = []
+        let list = entry.index(3)?
+        while list.next_elem()? is .Some(word) {
+            if words.len() == 4 { break }
+            words.push(word.as_str()?)
+        }
+        let shape = command_shape(words)
+        if shape == "SLOWLOG" { continue }
+        add(mut sums, Sum { identity: shape.clone(), title: shape, calls: 1, total_ms: ms, max_ms: .Some(ms) })
+    }
+}
+
+/// `HGETALL session:*`. Scripts and configuration commands keep their name only.
+pub fn command_shape(words: [str]) -> str {
+    if words.len == 0 { return "?" }
+    let name = std.text.upper(words[0])
+    if name == "SLOWLOG" || name == "EVAL" || name == "EVALSHA" || name == "FCALL" || words.len == 1 { return name }
+    let admin: Vec<str> = ["CONFIG", "CLIENT", "SCRIPT", "CLUSTER", "MEMORY", "ACL", "XINFO", "XGROUP", "OBJECT", "FUNCTION"]
+    if admin.contains(name.clone()) {
+        return "${name} ${name_pattern(std.text.upper(words[1]))}"
+    }
+    if name == "SCAN" {
+        return if words.len >= 4 && std.text.upper(words[2]) == "MATCH" { "SCAN MATCH ${key_pattern(words[3])}" } else { name }
+    }
+    "${name} ${key_pattern(words[1])}"
+}

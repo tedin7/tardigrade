@@ -1,0 +1,221 @@
+//! The one script a host runs: read-only commands, each with its own time limit, output gzipped.
+namespace tardigrade
+
+/// Where the last read of a source stopped.
+@derive(std.Json)
+pub struct SourceMemory {
+    id: str
+    /// Instant of the last good read.
+    at: i64 = 0
+    /// `stats_reset` of pg_stat_statements.
+    reset: i64 = 0
+    /// pg_stat_statements counters, one `queryid calls total_ms` per line.
+    counters: str = ""
+    inode: str = ""
+    offset: u64 = 0
+    /// Places of a site whose words are names.
+    collapsed: Vec<str> = []
+}
+
+/// A window longer than this is not compared: the sensor was stopped.
+const WINDOW_MAX: i64 = 3600
+/// The window of the first read.
+const WINDOW_FIRST: i64 = 600
+
+/// Seconds between the last good read and `now`.
+pub fn window_of(memory: SourceMemory, now: i64) -> i64 {
+    let age = now - memory.at
+    if age > 0 && age <= WINDOW_MAX { age } else { WINDOW_FIRST }
+}
+
+const HEADER: str = r#"S() { printf '\036S %s\n' "$1"; }
+E() { printf '\036E %s %s\n' "$1" "$2"; }
+up() { [ "$(timeout 5 docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || exit 3; }
+PSQL='U="${POSTGRES_USER:-postgres}"; D="${1:-${POSTGRES_DB:-$U}}"; PGOPTIONS="-c statement_timeout=5000 -c default_transaction_read_only=on" exec psql -X -q -At -F "$(printf "\t")" -U "$U" -d "$D"'
+pg() { timeout 8 docker exec -i "$1" sh -c "$PSQL" sh "$2"; }
+"#
+
+/// The script for `host`. Source `i` writes between the marks `S i` and `E i <exit status>`.
+pub fn host_script(host: HostSpec, memories: [SourceMemory], now: i64, limits: Thresholds) -> str {
+    let script = ""
+    script.push(HEADER)
+    if host.sources.any({ s => s.kind == "pagine" }) {
+        script.push("LOG=$(cat <<'AWK'\n")
+        script.push(LOG_AWK)
+        script.push("AWK\n)\n")
+    }
+    script.push("{\n")
+    for i in 0..host.sources.len() {
+        let source = host.sources[i]
+        if source.no_times { continue }
+        let memory = memory_of(memories, source_id(host, source))
+        script.push("S ${i}\n(\n")
+        if source.container.len() > 0 { script.push("up ${source.container}\n") }
+        push_source(mut script, source, memory, now, limits)
+        script.push(")\nE ${i} $?\n")
+    }
+    script.push("} | gzip -1\n")
+    script
+}
+
+pub fn memory_of(memories: [SourceMemory], id: str) -> SourceMemory {
+    for m in memories {
+        if m.id == id { return m.clone() }
+    }
+    SourceMemory { id: id.clone() }
+}
+
+priv fn push_source(mut script: str, source: SourceSpec, memory: SourceMemory, now: i64, limits: Thresholds) {
+    let box = source.container.clone()
+    if source.kind == "postgres" {
+        push_postgres(mut script, box, limits)
+    } else if source.kind == "clickhouse" {
+        // Asked first: a query on a missing table is an error in the server's log at every run.
+        script.push("has=$(timeout 5 docker exec ${box} clickhouse-client -q 'EXISTS TABLE system.query_log') || exit $?\n")
+        script.push("[ \"$$has\" = 1 ] || exit 60\n")
+        script.push("timeout 8 docker exec -i ${box} clickhouse-client <<'SQL'\n")
+        script.push(CLICKHOUSE_HEAD)
+        script.push("${window_of(memory, now)}")
+        script.push(CLICKHOUSE_TAIL)
+        script.push("SQL\n")
+    } else if source.kind == "mongo" {
+        script.push("timeout 10 docker logs --since ${window_of(memory, now)}s ${box} 2>&1 | grep -F '\"Slow query\"' | sed 's/\"remote\":\"[^\"]*\",//' | tail -c 900000\n")
+        if source.connections {
+            script.push("timeout 6 docker exec ${box} mongosh --quiet --norc --eval '")
+            script.push(MONGO_CONNECTIONS)
+            script.push("' 2>/dev/null\n")
+        }
+        script.push("true\n")
+    } else if source.kind == "redis" {
+        script.push("case \"$(timeout 5 docker exec ${box} redis-cli ping 2>&1)\" in\n")
+        script.push("PONG) timeout 5 docker exec ${box} redis-cli --json SLOWLOG GET 128 ;;\n")
+        script.push("*NOAUTH*) exit 6 ;;\n*) exit 5 ;;\nesac\n")
+    } else {
+        script.push("C='${box}'; P='${source.path}'; PI='${digits_only(memory.inode)}'; PO=${memory.offset}\n")
+        script.push(READ_LOG)
+    }
+}
+
+priv fn digits_only(text: str) -> str {
+    let bytes: [u8] = text
+    for c in bytes {
+        if !is_digit(c) { return "" }
+    }
+    text.clone()
+}
+
+priv fn push_postgres(mut script: str, box: str, limits: Thresholds) {
+    script.push("pg ${box} \"\" <<'SQL' || exit $?\n")
+    script.push(PG_CLUSTER)
+    script.push("SQL\n")
+    script.push("dbs=$(echo \"select datname from pg_database where not datistemplate and datname <> 'postgres' order by 1;\" | pg ${box} postgres) || exit $?\n")
+    script.push("for db in $$dbs; do\npg ${box} \"$$db\" <<'SQL'\n")
+    script.push("select /* tardigrade */ 'S', current_database(), schemaname || '.' || relname, n_live_tup, n_mod_since_analyze, (coalesce(last_analyze, last_autoanalyze) is null)::int\n")
+    script.push("from pg_stat_user_tables where n_live_tup >= ${limits.stats_rows} and n_mod_since_analyze > 0\n")
+    script.push("order by n_mod_since_analyze::float8 / greatest(n_live_tup, 1) desc limit 50;\n")
+    script.push("SQL\ndone\n")
+}
+
+const PG_CLUSTER: str = r#"select /* tardigrade */ 'X', count(*) from pg_extension where extname = 'pg_stat_statements';
+select /* tardigrade */ 'C', count(*), current_setting('max_connections') from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid();
+-- Without the extension the queries below would only fill the server's log with errors.
+select /* tardigrade */ count(*) > 0 as counted from pg_extension where extname = 'pg_stat_statements' \gset
+\if :counted
+select /* tardigrade */ to_regclass('pg_stat_statements_info') is not null as dated \gset
+\if :dated
+select /* tardigrade */ 'R', extract(epoch from stats_reset)::bigint from pg_stat_statements_info;
+\endif
+with q as materialized (
+  select /* tardigrade */ queryid, calls, total_exec_time,
+    btrim(regexp_replace(left(query, 1200), '/\*([^*]|\*+[^*/])*\*+/|--[^\n\r]*', ' ', 'g'), E' \t\n\r(') as body
+  from pg_stat_statements where queryid is not null and left(query, 1200) not like '%tardigrade%'),
+d as materialized (
+  select queryid, sum(calls) as calls, sum(total_exec_time) as total, max(body) as body from q
+  where body ~* '^(select|insert|update|delete|with|merge)\M'
+    and body !~* '(pg_stat_|pg_catalog|information_schema|pg_backend_pid|pg_database_size)'
+  group by queryid),
+top as (
+  (select queryid from d order by total desc limit 200)
+  union (select queryid from d order by total / greatest(calls, 1) desc limit 100))
+select /* tardigrade */ 'K', null::text, null::text, null::text, null::text
+union all (
+  select 'Q', d.queryid::text, d.calls::text, round(d.total::numeric, 1)::text,
+    case when top.queryid is not null then left(regexp_replace(d.body, '[\t\n\r]+', ' ', 'g'), 700) end
+  from d left join top using (queryid) order by d.total desc limit 10000);
+\endif
+"#
+
+const CLICKHOUSE_HEAD: str = r#"SELECT /* tardigrade */ normalized_query_hash, count(), sum(query_duration_ms), quantile(0.95)(query_duration_ms), max(query_duration_ms),
+  substringUTF8(replaceRegexpAll(normalizeQuery(any(query)), '\\s+', ' '), 1, 700)
+FROM system.query_log
+WHERE event_date >= yesterday() AND event_time > now() - INTERVAL "#
+
+const CLICKHOUSE_TAIL: str = r#" SECOND
+  AND type = 'QueryFinish' AND is_initial_query AND query_kind IN ('Select', 'Insert') AND log_comment != 'tardigrade'
+GROUP BY normalized_query_hash ORDER BY sum(query_duration_ms) DESC LIMIT 200
+SETTINGS max_execution_time = 5, log_comment = 'tardigrade'
+FORMAT TSV
+"#
+
+const MONGO_CONNECTIONS: str = r#"const c = db.serverStatus().connections; print("C\t" + c.current + "\t" + (c.current + c.available))"#
+
+/// Reads what was appended since the last run, following a rotation.
+const READ_LOG: str = r#"D() { if [ -n "$C" ]; then timeout 8 docker exec "$C" "$@"; else timeout 8 "$@"; fi; }
+cur=$(D sh -c "ls -t $P 2>/dev/null | head -n 1"); [ -n "$cur" ] || exit 4
+seen=$(D stat -c '%i %s' "$cur") || exit 4
+ino=${seen% *}; size=${seen#* }
+from=0
+if [ "$ino" = "$PI" ] && [ "$size" -ge "$PO" ]; then from=$PO
+elif [ -n "$PI" ]; then
+  old=$(D sh -c "ls -i $P $P.1 2>/dev/null" | awk -v i="$PI" '$1 == i { print $2; exit }')
+  if [ -n "$old" ] && [ "$old" != "$cur" ]; then D tail -c "+$((PO + 1))" "$old" | tail -c 16777216 | LC_ALL=C awk "$LOG"; fi
+else
+  from=$((size - 8388608))
+  if [ "$from" -gt 0 ]; then printf 'P\n'; else from=0; fi
+fi
+[ $((size - from)) -le 33554432 ] || from=$((size - 33554432))
+printf 'O\t%s\t%s\n' "$ino" "$size"
+D tail -c "+$((from + 1))" "$cur" | head -c $((size - from)) | LC_ALL=C awk "$LOG"
+"#
+
+/// One line per request: `L, time, status, milliseconds, bot, path`. The query string never leaves the host.
+const LOG_AWK: str = r#"function jv(k,   m) {
+  if (!match($0, "\"" k "\":\"[^\"]*\"")) return ""
+  m = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", m); sub("\"$", "", m); return m
+}
+function jn(k,   m) {
+  if (!match($0, "\"" k "\":\"?[0-9.]+")) return ""
+  m = substr($0, RSTART, RLENGTH); sub(".*:\"?", "", m); return m
+}
+function kv(k) {
+  if (!match($0, " " k "=[0-9.]+")) return ""
+  return substr($0, RSTART + length(k) + 2, RLENGTH - length(k) - 2)
+}
+BEGIN { BOT = "bot|crawl|spider|slurp|facebookexternalhit|preview|uptime|monitor|wget|curl|python|sonda|headless|scrapy|httpclient|go-http|scanner" }
+{
+  ts = ""; path = ""; st = ""; rt = ""; bot = 0
+  if (substr($0, 1, 1) == "{") {
+    ts = jv("ts"); if (ts == "") ts = jv("time")
+    path = jv("uri"); if (path == "" && jv("path_category") != "") path = "@" jv("path_category")
+    st = jn("status"); rt = jn("request_time")
+    if (jv("bot") != "" || jv("client_category") == "bot" || tolower(jv("ua")) ~ BOT) bot = 1
+  } else {
+    if (match($0, /\[[0-9][0-9]\/[A-Z][a-z][a-z]\/[0-9:]+ [+-][0-9]+\]/)) ts = substr($0, RSTART + 1, RLENGTH - 2)
+    else if ($1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/) ts = $1
+    rest = $0
+    if (match($0, /"(GET|POST|PUT|PATCH|DELETE|HEAD) [^"]*"/)) {
+      req = substr($0, RSTART, RLENGTH); after = substr($0, RSTART + RLENGTH); rest = substr($0, 1, RSTART - 1) after
+      split(req, r, " "); path = r[2]; split(after, f, " "); st = f[1]
+    } else if (match($0, / uri=[^ ]+/)) path = substr($0, RSTART + 5, RLENGTH - 5)
+    if (st == "") st = kv("status")
+    rt = kv("rt"); if (rt == "") rt = kv("duration"); if (rt == "") rt = kv("urt")
+    if (tolower(rest) ~ BOT) bot = 1
+  }
+  if (path == "" || rt == "") next
+  sub(/[?#].*/, "", path); gsub(/\t/, " ", path)
+  if (tolower(path) ~ /\.(js|mjs|css|map|png|jpg|jpeg|gif|webp|avif|svg|ico|woff|woff2|ttf|eot|mp4|webm|mp3|wasm|apk|gz)$/) next
+  if (++n > 60000) { over = 1; next }
+  printf "L\t%s\t%s\t%d\t%d\t%s\n", ts, st, rt * 1000, bot, substr(path, 1, 300)
+}
+END { if (over) print "V" }
+"#

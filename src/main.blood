@@ -1,0 +1,67 @@
+//! `tardigrade --config FILE [--out FILE] [--state FILE]`
+namespace tardigrade
+
+const USAGE: str = "usage: tardigrade --config FILE [--out FILE] [--state FILE] [--show HOST]\n\n--show prints the script that would run on HOST and runs nothing."
+
+struct Args { config: str, out: str = "", state: str = "", show: str = "" }
+
+pub fn parse_args(args: [str]) -> Option<Args> {
+    let parsed = Args { config: "" }
+    let i: u64 = 0
+    while i + 1 < args.len {
+        if args[i] == "--config" {
+            parsed.config = args[i + 1].clone()
+        } else if args[i] == "--out" {
+            parsed.out = args[i + 1].clone()
+        } else if args[i] == "--state" {
+            parsed.state = args[i + 1].clone()
+        } else if args[i] == "--show" {
+            parsed.show = args[i + 1].clone()
+        } else {
+            return .None
+        }
+        i += 2
+    }
+    if i != args.len || parsed.config.len() == 0 { return .None }
+    .Some(parsed)
+}
+
+priv fn start(args: Args) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let text = try { std.sys.Fs.read_text(args.config)? } catch { _ => fail Problem { text: "cannot read ${args.config}" } }
+    let config = try { parse_config(text)? } catch { BadConfig { text } => fail Problem { text } }
+    if args.out.len() > 0 { config.output = args.out.clone() }
+    if args.state.len() > 0 { config.state = args.state.clone() }
+    if args.show.len() > 0 { return show(config, args.show)? }
+    run(config)?
+}
+
+/// The exact commands of one host, for whoever wants to read them before they run.
+priv fn show(config: Config, name: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    for host in config.hosts {
+        if host.name != name { continue }
+        let memory = load_memory(config.state)
+        let script = host_script(host, memory.sources, epoch_now(), config.thresholds)
+        try { std.sys.Stdio.write_out(script)? } catch { e => fail Problem { text: "writing: ${e}" } }
+        return
+    }
+    fail Problem { text: "no host called ${name}" }
+}
+
+/// 0: the file is written, even when some source was not read. 1: nothing written. 2: bad arguments.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let .Some(args) = parse_args(std.os.args()) else {
+            std.sys.Stdio.eprintln(USAGE)
+            return 2
+        }
+        try {
+            start(args)?
+            0
+        } catch {
+            Problem { text } => {
+                std.sys.Stdio.eprintln("tardigrade: ${text}")
+                1
+            },
+        }
+    }
+}

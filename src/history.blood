@@ -1,0 +1,84 @@
+//! What the sensor remembers of each cause: hourly values, its state and since when.
+namespace tardigrade
+
+@derive(std.Json, Copy)
+pub struct Hour {
+    /// Hours since 1970.
+    h: i64
+    /// Sum of value times weight, and the sum of the weights.
+    s: f64
+    n: u64
+}
+
+@derive(std.Json)
+pub struct Item {
+    id: str
+    seen: i64 = 0
+    state: str = "ok"
+    since: i64 = 0
+    hours: Vec<Hour> = []
+}
+
+/// The state file.
+@derive(std.Json)
+pub struct Memory {
+    version: u64 = 1
+    sources: Vec<SourceMemory> = []
+    items: Vec<Item> = []
+}
+
+/// The days of history the usual value is taken from.
+const USUAL_HOURS: i64 = 168
+/// Measured hours needed before there is a usual value.
+const USUAL_MIN: u64 = 24
+/// A cause not measured for longer than this starts its state again.
+const GAP_MAX: i64 = 1800
+const SERIES_HOURS: i64 = 24
+/// An item not seen for this long is forgotten.
+pub const FORGET_AFTER: i64 = 8 * 86400
+
+/// The median of the hourly values of the seven days before `hour`.
+pub fn usual(item: Item, hour: i64) -> Option<f64> {
+    let values: Vec<f64> = []
+    for one in item.hours {
+        if one.h < hour && one.h >= hour - USUAL_HOURS && one.n > 0 { values.push(one.s / one.n.to_f64()) }
+    }
+    if values.len() < USUAL_MIN { return .None }
+    values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let mid = values.len() / 2
+    if values.len() % 2 == 1 { .Some(values[mid]) } else { .Some((values[mid - 1] + values[mid]) / 2.0) }
+}
+
+pub fn record(mut item: Item, hour: i64, value: f64, weight: u64) {
+    item.hours.retain { one => one.h > hour - USUAL_HOURS - SERIES_HOURS }
+    let count = item.hours.len()
+    if count > 0 && item.hours[count - 1].h == hour {
+        item.hours[count - 1].s += value * weight.to_f64()
+        item.hours[count - 1].n += weight
+    } else {
+        item.hours.push(Hour { h: hour, s: value * weight.to_f64(), n: weight })
+    }
+}
+
+/// The last 24 hourly values, the newest last; `.None` where nothing was measured.
+pub fn series(item: Item, hour: i64) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    for back in 0..SERIES_HOURS {
+        let wanted = hour - SERIES_HOURS + 1 + back
+        let value: Option<f64> = .None
+        for one in item.hours {
+            if one.h == wanted && one.n > 0 { value = .Some(round1(one.s / one.n.to_f64())) }
+        }
+        out.push(value)
+    }
+    out
+}
+
+/// Keeps since when the item has been in `state` without interruption.
+pub fn set_state(mut item: Item, state: str, now: i64) {
+    if item.state != state || item.since == 0 || now - item.seen > GAP_MAX {
+        item.state = state.clone()
+        item.since = now
+    }
+    item.seen = now
+}

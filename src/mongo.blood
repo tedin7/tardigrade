@@ -1,0 +1,98 @@
+//! MongoDB: the shape of its "Slow query" log lines. Names of fields, never their values.
+namespace tardigrade
+
+pub fn read_mongo(body: str, memory: SourceMemory, now: i64, spec: SourceSpec) -> Reading {
+    let sums = Sums.new()
+    let connections: Vec<Measure> = []
+    for line in body.split("\n") {
+        if line.starts_with("C\t") {
+            let f = line.split("\t")
+            if f.len() == 3 && parse_count(f[2]) > 0 {
+                connections.push(connections_measure(parse_count(f[1]), parse_count(f[2])))
+            }
+        } else if line.starts_with("{") {
+            if (try slow_operation(line)) is .Ok(one) { add(mut sums, one) }
+        }
+    }
+    let next = memory.clone()
+    next.at = now
+    let note: str = "solo le operazioni che mongo registra come lente"
+    if connections.len() == 0 { note = "${note}; connessioni non lette" }
+    let window = window_of(memory, now).to_u64()
+    let measures = of_slow_log(query_measures(move sums, spec.ignore), window)
+    for m in move connections { measures.push(m) }
+    Reading { note: .Some(note), window_s: .Some(window), measures, memory: next }
+}
+
+priv fn slow_operation(line: str) -> Sum fails { std.json.Bad } {
+    let attr = std.json.Cursor.new(line).field("attr")?
+    let ms = attr.f64_or("durationMillis", 0.0)?
+    let plan = attr.opt_str("planSummary")? ?? ""
+    let ns = attr.opt_str("ns")? ?? "?"
+    let name = "?"
+    let target = ""
+    let fields: Vec<str> = []
+    let command = attr.opt_field("originatingCommand")?
+    if command is .None { command = attr.opt_field("command")? }
+    if command is .Some(c) {
+        let walk = c
+        if walk.next_field()? is .Some(first) {
+            name = std.text.from_utf8_lossy(first.key_raw)
+            if first.value.kind()? is .Str { target = first.value.as_str()? }
+        }
+        command_fields(c, mut fields)?
+    }
+    let space = namespace_shape(ns, target)
+    let shape = "${space} ${name_pattern(name)}"
+    if fields.len() > 0 {
+        fields.sort()
+        shape.push(" {${std.text.join(fields, ", ")}}")
+    }
+    if plan.len() > 0 { shape.push(" [${plan}]") }
+    Sum { identity: shape.clone(), title: shorten(shape, TITLE_MAX), calls: 1, total_ms: ms, max_ms: .Some(ms), plan }
+}
+
+/// `db.collection`; a command logs `db.$cmd` and names the collection as its first value.
+priv fn namespace_shape(ns: str, target: str) -> str {
+    let full = if ns.ends_with(r".$cmd") && target.len() > 0 { "${ns[0..ns.len() - 4]}${target}" } else { ns.clone() }
+    name_pattern(full)
+}
+
+/// The field names a command filters and sorts on, and the stages of a pipeline.
+priv fn command_fields(command: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    for key in ["filter", "query", "q", "sort"] {
+        if command.opt_field(key)? is .Some(part) { field_names(part, mut out)? }
+    }
+    for key in ["updates", "deletes"] {
+        if command.opt_field(key)? is .Some(list) {
+            let walk = list
+            if walk.next_elem()? is .Some(first) {
+                if first.opt_field("q")? is .Some(q) { field_names(q, mut out)? }
+            }
+        }
+    }
+    if command.opt_field("pipeline")? is .Some(stages) {
+        let walk = stages
+        while walk.next_elem()? is .Some(stage) {
+            let inner = stage
+            if inner.next_field()? is .Some(f) {
+                let op = std.text.from_utf8_lossy(f.key_raw)
+                push_once(mut out, name_pattern(op))
+                if op == r"$match" { field_names(f.value, mut out)? }
+            }
+        }
+    }
+}
+
+priv fn field_names(part: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    if !(part.kind()? is .Object) { return }
+    let walk = part
+    while walk.next_field()? is .Some(f) {
+        if out.len() >= 12 { return }
+        push_once(mut out, name_pattern(std.text.from_utf8_lossy(f.key_raw)))
+    }
+}
+
+priv fn push_once(mut out: Vec<str>, move name: str) {
+    if !out.contains(name.clone()) { out.push(name) }
+}

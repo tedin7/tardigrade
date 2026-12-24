@@ -1,0 +1,146 @@
+//! PostgreSQL: what pg_stat_statements counted since the last run, connections and stale statistics.
+namespace tardigrade
+
+@derive(Copy)
+struct Counter { calls: u64, total_ms: f64 }
+
+struct PgRows {
+    extension: bool = false
+    counted: bool = false
+    reset: i64 = 0
+    used: Option<u64> = .None
+    most: u64 = 0
+    /// `queryid, calls, total_ms, text` of each query.
+    queries: Vec<str> = []
+    tables: Vec<str> = []
+}
+
+pub fn read_postgres(body: str, memory: SourceMemory, now: i64, spec: SourceSpec, limits: Thresholds) -> Reading {
+    let rows = pg_rows(body)
+    let reading = Reading { memory: memory.clone() }
+    let next = memory.clone()
+    next.at = now
+    if rows.counted {
+        let previous = counters_of(memory.counters)
+        let age = now - memory.at
+        let comparable = memory.at > 0 && age <= WINDOW_MAX && memory.counters.len() > 0
+        let reset = memory.reset != rows.reset
+        next.reset = rows.reset
+        next.counters = counter_text(rows.queries)
+        if !comparable {
+            reading.note = .Some("primo giro: le query si misurano dal prossimo")
+        } else if reset {
+            reading.note = .Some("contatori azzerati: finestra saltata")
+        } else {
+            reading.window_s = .Some(age.to_u64())
+            reading.measures = query_measures(move window_sums(rows.queries, previous), spec.ignore)
+        }
+    } else if !rows.extension {
+        reading.note = .Some("senza pg_stat_statements")
+    } else {
+        reading.note = .Some("pg_stat_statements non letto")
+        next.counters = ""
+    }
+    reading.memory = next
+    push_connections(mut reading.measures, rows)
+    push_statistics(mut reading.measures, rows.tables, limits)
+    reading
+}
+
+priv fn pg_rows(body: str) -> PgRows {
+    let rows = PgRows {}
+    for line in body.split("\n") {
+        let f = line.split("\t")
+        if f.len() < 1 { continue }
+        if f[0] == "Q" && f.len() >= 4 {
+            rows.queries.push(line.clone())
+        } else if f[0] == "S" && f.len() >= 5 {
+            rows.tables.push(line.clone())
+        } else if f[0] == "X" && f.len() >= 2 {
+            rows.extension = f[1] != "0"
+        } else if f[0] == "C" && f.len() >= 3 {
+            rows.used = .Some(parse_count(f[1]))
+            rows.most = parse_count(f[2])
+        } else if f[0] == "R" && f.len() >= 2 {
+            rows.reset = (try std.num.parse_i64(f[1])).ok() ?? 0
+        } else if f[0] == "K" {
+            rows.counted = true
+        }
+    }
+    rows
+}
+
+priv fn counter_text(queries: [str]) -> str {
+    let out = ""
+    for line in queries {
+        let f = line.split("\t")
+        out.push("${f[1]} ${f[2]} ${f[3]}\n")
+    }
+    out
+}
+
+priv fn counters_of(text: str) -> Map<str, Counter> {
+    let out: Map<str, Counter> = Map.new()
+    for line in text.split("\n") {
+        let f = line.split(" ")
+        if f.len() == 3 { out.insert(f[0].clone(), Counter { calls: parse_count(f[1]), total_ms: parse_ms(f[2]) }) }
+    }
+    out
+}
+
+/// What each query did since the previous counters. A counter that went down was reset: skipped.
+/// A query absent before did all of its calls in the window.
+priv fn window_sums(queries: [str], previous: Map<str, Counter>) -> Sums {
+    let sums = Sums.new()
+    for line in queries {
+        let f = line.split("\t")
+        let before = previous.get_cloned(f[1].clone()) ?? Counter { calls: 0, total_ms: 0.0 }
+        let calls = parse_count(f[2])
+        // Totals are printed with one decimal: a hair below zero is rounding.
+        let spent = parse_ms(f[3]) - before.total_ms
+        if calls <= before.calls || spent < -0.5 { continue }
+        let text = if f.len() > 4 && f[4].len() > 0 { f[4].clone() } else { "query senza testo (queryid ${f[1]})" }
+        let one = query_sum(text, calls - before.calls, if spent > 0.0 { spent } else { 0.0 })
+        if f.len() <= 4 || f[4].len() == 0 {
+            one.identity = "queryid ${f[1]}"
+            one.title = text
+        }
+        add(mut sums, one)
+    }
+    sums
+}
+
+priv fn push_connections(mut measures: Vec<Measure>, rows: PgRows) {
+    let .Some(used) = rows.used else { return }
+    if rows.most == 0 { return }
+    measures.push(connections_measure(used, rows.most))
+}
+
+pub fn connections_measure(used: u64, most: u64) -> Measure {
+    Measure {
+        genre: .Connections,
+        identity: "connessioni",
+        title: "Connessioni al database",
+        calls: .Some(used),
+        share_pct: .Some(used.to_f64() * 100.0 / most.to_f64()),
+        rows: most,
+    }
+}
+
+/// Tables large enough whose statistics are older than the threshold allows.
+priv fn push_statistics(mut measures: Vec<Measure>, tables: [str], limits: Thresholds) {
+    for line in tables {
+        let f = line.split("\t")
+        let live = parse_count(f[3])
+        let changed = parse_count(f[4])
+        if live < limits.stats_rows || changed.to_f64() * 100.0 <= limits.stats_changed_pct * live.to_f64() { continue }
+        measures.push(Measure {
+            genre: .Statistics,
+            identity: "${f[1]}/${f[2]}",
+            title: "Statistiche vecchie: ${f[2]}",
+            rows: live,
+            changed,
+            never_analyzed: f.len() > 5 && f[5] == "1",
+        })
+    }
+}

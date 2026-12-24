@@ -1,0 +1,20 @@
+{
+  "output": "/var/lib/tardigrade/lentezze.json",
+  "state": "/var/lib/tardigrade/lentezze-stato.json",
+  "hosts": [
+    {
+      "name": "web-1",
+      "sources": [
+        { "kind": "postgres", "site": "shop", "container": "shop-postgres" },
+        { "kind": "clickhouse", "site": "shop", "container": "shop-clickhouse" },
+        { "kind": "redis", "site": "shop", "container": "shop-redis" },
+        { "kind": "mongo", "site": "blog", "container": "blog-mongo", "connections": false },
+        { "kind": "pagine", "site": "shop", "name": "shop-web", "container": "shop-nginx", "path": "/var/log/nginx/access-*.log" },
+        { "kind": "pagine", "site": "blog", "name": "blog-web", "path": "/var/log/nginx/blog.log", "ignore": ["/export"] },
+        { "kind": "pagine", "site": "docs", "name": "docs-web", "no_times": true }
+      ]
+    },
+    { "name": "this-machine", "ssh": "local", "sources": [{ "kind": "postgres", "site": "crm", "container": "crm-db" }] }
+  ],
+  "thresholds": { "query_warn_ms": 1000, "page_warn_p95_ms": 2000 }
+}

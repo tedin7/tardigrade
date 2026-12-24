@@ -1,0 +1,98 @@
+//! The private configuration: which hosts, which sources, which thresholds.
+namespace tardigrade
+
+/// One thing to read on a host.
+@derive(std.Json)
+pub struct SourceSpec {
+    /// `postgres`, `clickhouse`, `mongo`, `redis` or `pagine` (access log with request times).
+    kind: str
+    site: str
+    name: str = ""
+    container: str = ""
+    /// Mongo only: also ask `serverStatus` for the connections, on a server that answers without a login.
+    connections: bool = false
+    /// Access log, inside the container when one is given. A glob picks the newest file.
+    path: str = ""
+    /// Queries or routes that contain one of these are left out (night jobs, imports).
+    ignore: Vec<str> = []
+    /// The log has no request times: the source is listed, nothing is read.
+    no_times: bool = false
+    keep_bots: bool = false
+}
+
+@derive(std.Json)
+pub struct HostSpec {
+    name: str
+    /// ssh alias; empty means `name`, `local` runs without ssh.
+    ssh: str = ""
+    sources: Vec<SourceSpec>
+}
+
+@derive(std.Json)
+pub struct Config {
+    hosts: Vec<HostSpec>
+    output: str = "lentezze.json"
+    state: str = "lentezze-stato.json"
+    thresholds: Thresholds = Thresholds {}
+}
+
+pub struct BadConfig { text: str }
+
+/// The configuration in `text`. Every name that reaches a shell is checked here.
+pub fn parse_config(text: str) -> Config fails { BadConfig } {
+    let config = try { std.json.decode<Config>(text)? } catch { e => fail BadConfig { text: "configuration: ${e}" } }
+    let seen: Vec<str> = []
+    for host in config.hosts {
+        check_name(ssh_name(host), "@", "host")?
+        for source in host.sources {
+            check_source(source)?
+            let id = source_id(host, source)
+            if seen.contains(id) { fail BadConfig { text: "two sources are called ${id}" } }
+            seen.push(id)
+        }
+    }
+    config
+}
+
+pub fn ssh_name(host: HostSpec) -> str {
+    if host.ssh.len() > 0 { host.ssh.clone() } else { host.name.clone() }
+}
+
+pub fn source_id(host: HostSpec, source: SourceSpec) -> str {
+    let name = if source.name.len() > 0 {
+        source.name.clone()
+    } else if source.container.len() > 0 {
+        source.container.clone()
+    } else {
+        source.path.clone()
+    }
+    "${host.name}/${name}"
+}
+
+priv fn check_source(s: SourceSpec) fails { BadConfig } {
+    let known: Vec<str> = ["postgres", "clickhouse", "mongo", "redis", "pagine"]
+    if !known.contains(s.kind.clone()) { fail BadConfig { text: "unknown source kind ${s.kind}" } }
+    if s.no_times { return }
+    if s.kind != "pagine" && s.container.len() == 0 { fail BadConfig { text: "a ${s.kind} source needs a container" } }
+    if s.kind == "pagine" && s.path.len() == 0 { fail BadConfig { text: "a pagine source needs a path" } }
+    if s.container.len() > 0 { check_name(s.container, "", "container")? }
+    if s.path.len() > 0 { check_name(s.path, "/*", "path")? }
+}
+
+priv fn one_of(c: u8, set: [u8]) -> bool {
+    for x in set {
+        if x == c { return true }
+    }
+    false
+}
+
+/// Letters, digits, `_.-` and the characters in `extra`; never a leading dash.
+priv fn check_name(name: str, extra: str, what: str) fails { BadConfig } {
+    let bytes: [u8] = name
+    let more: [u8] = extra
+    let fine = bytes.len > 0 && bytes[0] != '-'
+    for c in bytes {
+        if !(is_alnum(c) || c == '_' || c == '.' || c == '-' || one_of(c, more)) { fine = false }
+    }
+    if !fine { fail BadConfig { text: "${what} name has characters that are not allowed: ${name}" } }
+}

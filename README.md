@@ -1,0 +1,77 @@
+# tardigrade
+
+Finds the slow queries and slow pages of your sites before they become errors. Written in [Blood](https://github.com/anomalyco/blood).
+
+One run reads every host at once over ssh, **read only**, and writes one JSON file that a dashboard can show. Run it from a timer every 10 minutes. It installs nothing on the hosts.
+
+This is an independent project, not part of Blood. It was written with AI assistance.
+
+## What it reads
+
+| Source (`kind`) | How | What you get |
+|---|---|---|
+| `postgres` | `pg_stat_statements` differences between two runs, `pg_stat_activity`, `pg_stat_user_tables` | slow queries, connections near the maximum, stale statistics |
+| `clickhouse` | `system.query_log` of the window | slow queries |
+| `mongo` | "Slow query" lines of `docker logs` | shapes of slow operations |
+| `redis` | `SLOWLOG GET` | slow commands, with key patterns |
+| `pagine` | access logs that record a request time (text with `rt=`, `duration=` or `urt=`, or JSON with `request_time`) | p95, mean and worst per route |
+
+Databases are containers reached with `docker exec`, with the logins the container already has. No password is read, typed or stored: a server that asks for one is left alone and said so in a note. Mongo connections are asked only with `"connections": true`, for a server that answers without a login.
+
+A missing table or extension is checked before it is queried, so a run does not leave errors in the server's own logs.
+
+## Use
+
+```sh
+blood build --release tardigrade.main -o tardigrade
+./tardigrade --config config.json                 # writes the files named in the config
+./tardigrade --config config.json --show web-1    # prints the script for web-1 and runs nothing
+```
+
+See `config.example.json`. `ssh` is an alias of your ssh config (default: the host `name`), or `local`. Exit status: 0 the file is written (even if some source was not read), 1 nothing written, 2 bad arguments.
+
+Capabilities: `Env`, `Fs`, `Stdio`, `Process`, `Clock`. On the hosts it needs a shell, `docker`, `awk` and `gzip`.
+
+## The output
+
+Keys and messages are in Italian. `fonti` lists every source with `ok`, `errore` or `nota`. `voci` lists what is slow: every `critico` and `attenzione`, plus the 5 `ok` that took most time in each source, 400 at most. A missing value is `null`, never 0.
+
+Titles have fixed forms, so a page can rely on them:
+
+| What | `titolo` |
+|---|---|
+| mongo | `db.collection op {fields}`, then `[plan]` when mongo logs it; `{fields}` is absent when the command filters on nothing |
+| page | `/route/{x}` (`{n}` a number, `{x}` a code or a name); `/categoria NAME` for a log that records categories |
+| stale statistics | `Statistiche vecchie: schema.table` |
+| connections | `Connessioni al database` |
+
+`solo_lente: true` marks entries from a slow log (mongo, redis): `chiamate`, `media_ms` and `totale_s` count only the operations the server logged as slow, and `quota_pct` is `null`.
+
+`prima_ms`, `volte` and `andamento` compare the mean for queries and the p95 for pages. `prima_ms` stays `null` until 24 hours have been measured. `dal` is since when the entry has had its present `stato`.
+
+## Thresholds
+
+All in `src/judge.blood`; any of them can be set under `thresholds` in the config.
+
+| | attenzione | critico |
+|---|---|---|
+| query | mean >= 1 s with >= 5 calls, or >= 2x usual and mean >= 200 ms | mean >= 5 s with >= 5 calls, or >= 4x usual, mean >= 1 s and >= 10% of the time |
+| slow log | >= 5 in the window, mean >= 100 ms | >= 20 in the window, mean >= 5 s |
+| page | p95 >= 2 s with >= 20 requests | p95 >= 5 s with >= 50 requests, or >= 4x usual and p95 >= 2 s |
+| connections | >= 70% of the maximum | >= 85% |
+| statistics | table >= 50,000 rows with > 20% changed | never |
+
+## Privacy
+
+Nothing that names a person is written. Query texts lose literals and comments. Redis keys keep their first word. Mongo gives field names, not values. Paths lose the query string on the host itself; numbers, codes, names and places with many different words become `{n}` or `{x}`; a route asked fewer than 5 times is never written.
+
+This is a heuristic for paths: a name written as one plain lowercase word, in a place with few different words and not after a word like `player` or `user`, would stay.
+
+## Limits
+
+- The first run reports no PostgreSQL query: there is nothing to subtract from yet.
+- A query outside the 200 heaviest and 100 slowest has no text; it is shown by its `queryid`.
+- Only `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `WITH` and `MERGE` count: `VACUUM`, `ANALYZE`, `CREATE INDEX`, `COPY` (pg_dump) and monitoring queries do not. Other night jobs can be left out with `ignore`.
+- Requests of bots are not counted when the log tells them apart (`keep_bots` counts them).
+- At most 60,000 log lines per source and run; a note says when more were there.
+- A host that does not answer in 25 s is marked not read.

@@ -1,0 +1,8 @@
+/// `tardigrade`: reads slow queries and slow pages from many hosts, read-only, and writes one JSON file.
+Package {
+    name: "tardigrade"
+    version: "0.1.0"
+    src: "src"
+    entry: "tardigrade.main"
+    caps: [.Env, .Fs, .Stdio, .Process, .Clock]
+}

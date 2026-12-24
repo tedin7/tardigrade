@@ -1,0 +1,155 @@
+//! Values never leave this module: query texts, key names and field names lose them here.
+namespace tardigrade
+
+/// A query with its string and number literals replaced by `?` and its comments removed.
+/// Placeholders (`$1`) and identifiers stay.
+pub fn scrub_sql(sql: str) -> str {
+    let b: [u8] = sql
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if c == '\'' {
+            i = string_end(b, i + 1)
+            out.push('?')
+        } else if c == '$' {
+            i = dollar(b, i, mut out)
+        } else if c == '"' {
+            let end = std.num.min(find_byte(b, i + 1, '"') + 1, b.len)
+            out.push_bytes(b[i..end])
+            i = end
+        } else if c == '/' && i + 1 < b.len && b[i + 1] == '*' {
+            i = comment_end(b, i + 2)
+            push_space(mut out)
+        } else if c == '-' && i + 1 < b.len && b[i + 1] == '-' {
+            i = find_byte(b, i, '\n')
+            push_space(mut out)
+        } else if is_space(c) {
+            push_space(mut out)
+            i += 1
+        } else if is_digit(c) && !inside_word(out) {
+            while i < b.len && (is_alnum(b[i]) || b[i] == '.') { i += 1 }
+            out.push('?')
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    std.text.trim(std.text.from_utf8_lossy(out))
+}
+
+/// The same query whatever the number of items in its lists, for its identity.
+pub fn query_identity(scrubbed: str) -> str {
+    let b: [u8] = scrubbed
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len {
+        if b[i] == '$' && i + 1 < b.len && is_digit(b[i + 1]) {
+            i += 1
+            while i < b.len && is_digit(b[i]) { i += 1 }
+            out.push('?')
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    let text = std.text.from_utf8_lossy(out)
+    for (long, short) in [("?, ?", "?"), ("?,?", "?"), ("(?), (?)", "(?)"), ("(?),(?)", "(?)")] {
+        while text.contains(long) { text = text.replace(long, short) }
+    }
+    text
+}
+
+priv fn push_space(mut out: Vec<u8>) {
+    if out.len() > 0 && out[out.len() - 1] != ' ' { out.push(' ') }
+}
+
+priv fn inside_word(out: Vec<u8>) -> bool {
+    if out.len() == 0 { return false }
+    let last = out[out.len() - 1]
+    is_alnum(last) || last == '_' || last == '$'
+}
+
+priv fn find_byte(b: [u8], from: u64, c: u8) -> u64 {
+    let i = from
+    while i < b.len && b[i] != c { i += 1 }
+    i
+}
+
+/// Past the closing quote. A backslash is taken as an escape: at worst more is hidden.
+priv fn string_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len {
+        if b[i] == '\\' {
+            i += 2
+        } else if b[i] != '\'' {
+            i += 1
+        } else if i + 1 < b.len && b[i + 1] == '\'' {
+            i += 2
+        } else {
+            return i + 1
+        }
+    }
+    b.len
+}
+
+priv fn comment_end(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 1 < b.len {
+        if b[i] == '*' && b[i + 1] == '/' { return i + 2 }
+        i += 1
+    }
+    b.len
+}
+
+/// `$1` stays; `$tag$ ... $tag$` becomes `?`.
+priv fn dollar(b: [u8], at: u64, mut out: Vec<u8>) -> u64 {
+    let i = at + 1
+    while i < b.len && (is_alnum(b[i]) || b[i] == '_') { i += 1 }
+    let tag = i < b.len && b[i] == '$' && (i == at + 1 || !is_digit(b[at + 1]))
+    if !tag {
+        out.push_bytes(b[at..i])
+        return i
+    }
+    let mark = b[at..i + 1]
+    let end = i + 1
+    while end + mark.len <= b.len && !b[end..end + mark.len].eq(mark) { end += 1 }
+    out.push('?')
+    std.num.min(end + mark.len, b.len)
+}
+
+/// A cache key without what identifies someone: the first word stays, the rest is `*`.
+pub fn key_pattern(key: str) -> str {
+    let parts = key.split(":")
+    let head = if parts.len() > 0 && plain_word(parts[0]) { parts[0].clone() } else { "{x}" }
+    if parts.len() > 1 { "${head}:*" } else { head }
+}
+
+priv fn plain_word(s: str) -> bool {
+    let b: [u8] = s
+    let fine = b.len > 0 && b.len <= 24
+    for c in b {
+        if !(is_alpha(c) || c == '_' || c == '-') { fine = false }
+    }
+    fine
+}
+
+/// A collection or field name; digit runs become `{n}`, anything odd `{x}`.
+pub fn name_pattern(name: str) -> str {
+    let b: [u8] = name
+    if b.len > 48 { return "{x}" }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len {
+        let c = b[i]
+        if is_digit(c) {
+            while i < b.len && is_digit(b[i]) { i += 1 }
+            out.push_str("{n}")
+            continue
+        }
+        if !(is_alpha(c) || c == '_' || c == '.' || c == '$' || c == '-') { return "{x}" }
+        out.push(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}

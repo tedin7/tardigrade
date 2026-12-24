@@ -1,0 +1,131 @@
+//! When a cause is shown as slow, and what a run compares it with.
+namespace tardigrade
+
+priv const PG: str = r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [{"kind": "postgres", "site": "s", "container": "pg"}]}]}"#
+
+priv const WEB: str = r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [{"kind": "pagine", "site": "s", "name": "web", "path": "/a.log"}]}]}"#
+
+priv const NOW: i64 = 1798700400
+
+/// The answer of a postgres source with these `queryid, calls, total_ms, text` lines.
+priv fn pg_answer(reset: i64, rows: [str]) -> Vec<Answer> {
+    let body = "X\t1\nR\t${reset}\nK\t\t\t\t\n"
+    for row in rows { body.push("Q\t${row.replace(" | ", "\t")}\n") }
+    [Answer.Text { text: marked(0, body, 0) }]
+}
+
+/// Two runs ten minutes apart over a fresh state; the second one's report.
+priv fn second_run(first: [str], second: [str], reset_before: i64, reset_after: i64) -> Report {
+    let config = config_of(PG)
+    let (_, memory) = assemble(config, pg_answer(reset_before, first), Memory {}, NOW, 1)
+    let (report, _) = assemble(config, pg_answer(reset_after, second), move memory, NOW + 600, 1)
+    report
+}
+
+priv fn state_of(report: Report, title: str) -> str {
+    for v in report.voci {
+        if v.titolo == title { return v.stato.clone() }
+    }
+    "absent"
+}
+
+test "a query is measured on what it did since the previous run" {
+    let report = second_run(["1 | 100 | 1000 | SELECT a"], ["1 | 110 | 13000 | SELECT a"], 5, 5)
+    assert report.voci.len() == 1
+    let v = report.voci[0]
+    assert v.chiamate == .Some(10) && v.media_ms == .Some(1200.0) && v.finestra_is(report)
+    assert v.stato == "attenzione" && v.motivo == "media 1,2 s su 10 chiamate"
+}
+
+priv fn Voce.finestra_is(v: Voce, report: Report) -> bool {
+    v.fonte == report.fonti[0].id && report.fonti[0].finestra_s == .Some(600)
+}
+
+test "the first run reports no query" {
+    let (report, _) = assemble(config_of(PG), pg_answer(5, ["1 | 100 | 900000 | SELECT a"]), Memory {}, NOW, 1)
+    assert report.voci.len() == 0
+    assert report.fonti[0].ok && report.fonti[0].finestra_s is .None
+}
+
+test "a counter that went down is not measured" {
+    let report = second_run(["1 | 100 | 1000 | SELECT a", "2 | 5 | 10 | SELECT b"], ["1 | 3 | 30000 | SELECT a", "2 | 15 | 20010 | SELECT b"], 5, 5)
+    assert state_of(report, "SELECT a") == "absent"
+    assert state_of(report, "SELECT b") == "attenzione"
+}
+
+test "a statistics reset gives no query for that window" {
+    let report = second_run(["1 | 100 | 1000 | SELECT a"], ["1 | 200 | 900000 | SELECT a"], 5, 9)
+    assert report.voci.len() == 0
+    assert report.fonti[0].nota == .Some("contatori azzerati: finestra saltata")
+}
+
+test "query thresholds at their edges" {
+    let zero = ["1 | 0 | 0 | SELECT a", "2 | 0 | 0 | SELECT b", "3 | 0 | 0 | SELECT c", "4 | 0 | 0 | SELECT d"]
+    let report = second_run(zero, ["1 | 5 | 4999.5 | SELECT a", "2 | 5 | 5000 | SELECT b", "3 | 4 | 40000 | SELECT c", "4 | 5 | 25000 | SELECT d"], 5, 5)
+    assert state_of(report, "SELECT a") == "ok"
+    assert state_of(report, "SELECT b") == "attenzione"
+    assert state_of(report, "SELECT c") == "ok"
+    assert state_of(report, "SELECT d") == "critico"
+}
+
+test "connections are shown from 70 percent and critical from 85" {
+    for (used, state) in [(69u64, "absent"), (70u64, "attenzione"), (85u64, "critico")] {
+        let body = "X\t0\nC\t${used}\t100\n"
+        let (report, _) = assemble(config_of(PG), [Answer.Text { text: marked(0, body, 0) }], Memory {}, NOW, 1)
+        assert state_of(report, "Connessioni al database") == state
+    }
+}
+
+priv fn page_run(requests: u64, ms: u64, move memory: Memory, now: i64) -> (Report, Memory) {
+    let body = ""
+    for _ in 0..requests { body.push("L\t\t200\t${ms}\t0\t/it/mappa\n") }
+    assemble(config_of(WEB), [Answer.Text { text: marked(0, body, 0) }], move memory, now, 1)
+}
+
+test "page thresholds at their edges" {
+    for (requests, ms, state) in [(19u64, 3000u64, "ok"), (20u64, 2000u64, "attenzione"), (20u64, 1999u64, "ok"), (49u64, 6000u64, "attenzione"), (50u64, 5000u64, "critico")] {
+        let (report, _) = page_run(requests, ms, Memory {}, NOW)
+        assert state_of(report, "/it/mappa") == state
+    }
+}
+
+test "after a day of history a page is compared with its usual p95" {
+    let memory = Memory {}
+    for hour in 0i64..23 {
+        let (report, next) = page_run(20, 500, move memory, NOW + hour * 3600)
+        assert report.voci[0].prima_ms is .None && report.voci[0].volte is .None
+        memory = move next
+    }
+    let (_, next) = page_run(20, 500, move memory, NOW + 23 * 3600)
+    let (report, after) = page_run(20, 2100, move next, NOW + 24 * 3600)
+    let v = report.voci[0]
+    assert v.prima_ms == .Some(500.0) && v.volte == .Some(4.2) && v.stato == "critico"
+    assert v.andamento.len() == 24 && v.andamento[23] == .Some(2100.0) && v.andamento[22] == .Some(500.0)
+    let (still, _) = page_run(20, 2100, move after, NOW + 24 * 3600 + 600)
+    assert still.voci[0].dal == v.dal
+    assert still.voci[0].id == v.id
+}
+
+priv const SLOW_LOG: str = r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [{"kind": "redis", "site": "s", "container": "r"}]}]}"#
+
+priv fn slow_log_run(count: u64, micros: u64) -> Voce {
+    let entries = ["[${i},${NOW},${micros},[\"GET\",\"a\"],\"x\",\"\"]" for i in 0..count]
+    let body = "[${std.text.join(entries, ",")}]"
+    let (report, _) = assemble(config_of(SLOW_LOG), [Answer.Text { text: marked(0, body, 0) }], Memory {}, NOW + 1, 1)
+    report.voci[0].clone()
+}
+
+test "a slow log is judged on how often, and claims no share" {
+    for (count, micros, state) in [(4u64, 9000000u64, "ok"), (5u64, 200000u64, "attenzione"), (5u64, 20000u64, "ok"), (19u64, 6000000u64, "attenzione"), (20u64, 5000000u64, "critico")] {
+        assert slow_log_run(count, micros).stato == state
+    }
+    let v = slow_log_run(23, 10800000)
+    assert v.solo_lente && v.quota_pct is .None
+    assert v.motivo == "23 volte lenta in 10 minuti, in media 10,8 s"
+}
+
+test "a redis that asks for a password is noted, not shown as broken" {
+    let (report, _) = assemble(config_of(SLOW_LOG), [Answer.Text { text: marked(0, "", 6) }], Memory {}, NOW, 1)
+    let f = report.fonti[0]
+    assert f.ok && f.letto_il is .None && f.nota == .Some("non letto: redis chiede la password")
+}

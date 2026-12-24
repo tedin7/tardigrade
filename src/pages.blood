@@ -1,0 +1,114 @@
+//! Access logs with request times: count, mean, p95 and worst per route.
+namespace tardigrade
+
+/// A route asked for less often than this is never written: it may name someone.
+const ROUTE_MIN: u64 = 5
+/// Lines may be written slightly before the previous run ended.
+const SLACK: i64 = 60
+
+struct Request { segments: Vec<str>, ms: u64 }
+
+struct Times { route: str, ms: Vec<u64> }
+
+pub fn read_pages(body: str, status: i64, memory: SourceMemory, now: i64, spec: SourceSpec) -> Reading {
+    if status != 0 { return failed(memory, status_text(status, "log")) }
+    let next = memory.clone()
+    next.at = now
+    let requests: Vec<Request> = []
+    let cut = false
+    // The first read takes only the end of a log: it may start inside the window.
+    let tail_only = false
+    let oldest = now
+    let since = now - window_of(memory, now) - SLACK
+    for line in body.split("\n") {
+        let f = line.split("\t")
+        if f[0] == "O" && f.len() == 3 {
+            next.inode = f[1].clone()
+            next.offset = parse_count(f[2])
+        } else if f[0] == "V" {
+            cut = true
+        } else if f[0] == "P" {
+            tail_only = true
+        } else if f[0] == "L" && f.len() == 6 {
+            if log_instant(f[1]) is .Some(at) && at < oldest { oldest = at }
+            if counts(f, since, spec) {
+                requests.push(Request { segments: segments_of(f[5]), ms: parse_count(f[3]) })
+            }
+        }
+    }
+    if tail_only && oldest > since + SLACK { cut = true }
+    let routes = [r.segments.clone() for r in requests]
+    collapse_names(mut routes, mut next.collapsed)
+    for i in 0..requests.len() { requests[i].segments = routes[i].clone() }
+    Reading {
+        note: if cut { .Some("troppe righe: finestra letta in parte") } else { .None },
+        window_s: .Some(window_of(memory, now).to_u64()),
+        measures: route_measures(requests, spec.ignore),
+        memory: next,
+    }
+}
+
+/// `L, time, status, ms, bot, path`: inside the window, a whole answer, asked by a person.
+priv fn counts(f: [str], since: i64, spec: SourceSpec) -> bool {
+    if f[4] == "1" && !spec.keep_bots { return false }
+    // 499: the visitor left. 101: a socket, open for as long as it lasts.
+    if f[2] == "499" || f[2] == "101" { return false }
+    if is_stream(f[5]) { return false }
+    let .Some(at) = log_instant(f[1]) else { return true }
+    at >= since
+}
+
+priv fn is_stream(path: str) -> bool {
+    for part in path.split("/") {
+        if part == "ws" || part == "sse" || part == "stream" || part == "websocket" || part == "socket.io" { return true }
+    }
+    false
+}
+
+/// A log that records a category instead of a path writes it as `@category`.
+priv fn segments_of(path: str) -> Vec<str> {
+    if path.starts_with("@") { ["categoria ${name_pattern(path[1..path.len()])}"] } else { route_segments(path) }
+}
+
+priv fn route_measures(requests: [Request], ignore: [str]) -> Vec<Measure> {
+    let at: Map<str, u64> = Map.new()
+    let groups: Vec<Times> = []
+    for request in requests {
+        let route = route_text(request.segments)
+        if at.get_cloned(route.clone()) is .Some(i) {
+            groups[i].ms.push(request.ms)
+        } else {
+            at.insert(route.clone(), groups.len())
+            groups.push(Times { route, ms: [request.ms] })
+        }
+    }
+    let all: u64 = 0
+    for request in requests { all += request.ms }
+    let out: Vec<Measure> = []
+    for group in mut groups {
+        if group.ms.len() < ROUTE_MIN || ignored(group.route, ignore) { continue }
+        let route = group.route.clone()
+        out.push(route_measure(route, mut group.ms, all))
+    }
+    out
+}
+
+priv fn route_measure(route: str, mut ms: Vec<u64>, all: u64) -> Measure {
+    ms.sort()
+    let n = ms.len()
+    let total: u64 = 0
+    for one in ms { total += one }
+    // Nearest rank: the time 95 requests in 100 stay within.
+    let rank = (n * 95 + 99) / 100
+    Measure {
+        genre: .Endpoint,
+        identity: route.clone(),
+        title: route.clone(),
+        calls: .Some(n),
+        mean_ms: .Some(total.to_f64() / n.to_f64()),
+        p95_ms: .Some(ms[rank - 1].to_f64()),
+        max_ms: .Some(ms[n - 1].to_f64()),
+        total_s: .Some(total.to_f64() / 1000.0),
+        share_pct: .Some(if all > 0 { total.to_f64() * 100.0 / all.to_f64() } else { 0.0 }),
+    }
+}

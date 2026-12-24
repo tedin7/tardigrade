@@ -1,0 +1,29 @@
+//! ClickHouse: the queries the query log finished in the window.
+namespace tardigrade
+
+/// Exit status of clickhouse-client for a table that does not exist.
+const NO_SUCH_TABLE: i64 = 60
+
+pub fn read_clickhouse(body: str, status: i64, memory: SourceMemory, now: i64, spec: SourceSpec) -> Reading {
+    if status == NO_SUCH_TABLE {
+        return Reading { note: .Some("senza query_log"), memory: memory.clone() }
+    }
+    if status != 0 { return failed(memory, status_text(status, "clickhouse")) }
+    let sums = Sums.new()
+    for line in body.split("\n") {
+        let f = line.split("\t")
+        if f.len() < 6 { continue }
+        let one = query_sum(unescape_tsv(f[5]), parse_count(f[1]), parse_ms(f[2]))
+        one.p95_ms = .Some(parse_ms(f[3]))
+        one.max_ms = .Some(parse_ms(f[4]))
+        add(mut sums, one)
+    }
+    let next = memory.clone()
+    next.at = now
+    Reading { window_s: .Some(window_of(memory, now).to_u64()), measures: query_measures(move sums, spec.ignore), memory: next }
+}
+
+/// The line breaks and quotes TSV writes as two characters.
+priv fn unescape_tsv(text: str) -> str {
+    text.replace("\\n", " ").replace("\\t", " ").replace("\\'", "'")
+}

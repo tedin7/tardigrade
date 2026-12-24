@@ -1,0 +1,65 @@
+//! Small helpers on bytes and numbers.
+namespace tardigrade
+
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_alpha(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+pub fn is_alnum(c: u8) -> bool { is_digit(c) || is_alpha(c) }
+
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+pub fn parse_count(s: str) -> u64 {
+    (try std.num.parse_u64(s)).ok() ?? 0
+}
+
+pub fn parse_ms(s: str) -> f64 {
+    (try std.num.parse_f64(s)).ok() ?? 0.0
+}
+
+/// At most `max` bytes of `s`, cut at a character boundary and marked.
+pub fn shorten(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    "${s[0..s.floor_char_boundary(max)]}..."
+}
+
+pub fn round1(x: f64) -> f64 {
+    std.f64.round(x * 10.0) / 10.0
+}
+
+/// One decimal with a comma, as Italian writes it: `2,6`.
+pub fn decimal(x: f64) -> str {
+    let tenths = std.f64.round(x * 10.0).to_u64()
+    "${tenths / 10},${tenths % 10}"
+}
+
+/// `5,4 s` or `320 ms`.
+pub fn duration_text(ms: f64) -> str {
+    if ms >= 1000.0 { "${decimal(ms / 1000.0)} s" } else { "${std.f64.round(ms).to_u64()} ms" }
+}
+
+/// Thousands separated by dots: `80.000`.
+pub fn grouped(n: u64) -> str {
+    let digits = "${n}"
+    let len = digits.len()
+    let out = ""
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push(".") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// Twelve hex characters that stay the same for the same cause.
+pub fn fingerprint(source: str, genre: str, identity: str) -> str {
+    let key = "${source}\n${genre}\n${identity}"
+    let hash = std.hash.blake3(key)
+    let hex: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for i in 0u64..6 {
+        let b = hash[i]
+        out.push(hex[(b >> 4).to_u64()])
+        out.push(hex[(b & 15).to_u64()])
+    }
+    std.text.from_utf8_lossy(out)
+}

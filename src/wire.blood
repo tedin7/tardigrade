@@ -1,0 +1,51 @@
+//! What a host answered, cut back into one piece per source.
+namespace tardigrade
+
+const MARK: u8 = 30
+
+pub struct Section {
+    index: u64
+    /// Exit status of the source's commands.
+    status: i64
+    body: str
+}
+
+/// The sections that ended. One cut in the middle is not here, so its source counts as not read.
+pub fn sections(text: str) -> Vec<Section> {
+    let out: Vec<Section> = []
+    let body = ""
+    let open = false
+    for line in text.split("\n") {
+        let bytes: [u8] = line
+        if bytes.len > 0 && bytes[0] == MARK {
+            let rest = line[1..line.len()].clone()
+            let words = rest.split(" ")
+            if words.len() == 2 && words[0] == "S" {
+                open = true
+                body = ""
+            } else if open && words.len() == 3 && words[0] == "E" {
+                let status = (try std.num.parse_i64(words[2])).ok() ?? -1
+                out.push(Section { index: parse_count(words[1]), status, body: std.mem.take(mut body) })
+                open = false
+            }
+        } else if open {
+            body.push(line)
+            body.push("\n")
+        }
+    }
+    out
+}
+
+pub fn section_of(all: [Section], index: u64) -> Option<str> {
+    for s in all {
+        if s.index == index { return .Some(s.body.clone()) }
+    }
+    .None
+}
+
+pub fn status_of(all: [Section], index: u64) -> Option<i64> {
+    for s in all {
+        if s.index == index { return .Some(s.status) }
+    }
+    .None
+}

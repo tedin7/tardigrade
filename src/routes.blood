@@ -1,0 +1,98 @@
+//! Paths to routes: numbers, codes and proper names are replaced before anything is kept.
+namespace tardigrade
+
+const MAX_SEGMENTS: u64 = 6
+/// More different words than this in one place are names, not sections.
+const FAN_OUT: u64 = 8
+
+/// The segments of `path`, each either a word of the site or `{n}` / `{x}`.
+pub fn route_segments(path: str) -> Vec<str> {
+    let bare = path.split("?")[0].split("#")[0].clone()
+    let out: Vec<str> = []
+    for part in bare.split("/") {
+        if part.len() == 0 { continue }
+        if out.len() == MAX_SEGMENTS {
+            out.push("...")
+            break
+        }
+        let shape = segment_shape(part)
+        let named = shape == part && out.len() > 0 && names_follow(out[out.len() - 1]) && !verb(part)
+        out.push(if named { "{x}" } else { shape })
+    }
+    out
+}
+
+priv fn segment_shape(part: str) -> str {
+    let b: [u8] = part
+    let digits = true
+    for c in b { if !is_digit(c) { digits = false } }
+    if digits { return "{n}" }
+    if b.len == 2 && b[0] == 'v' && is_digit(b[1]) { return part.clone() }
+    if b.len > 32 { return "{x}" }
+    let dots: u64 = 0
+    for c in b {
+        if c == '.' { dots += 1 } else if !((c >= 'a' && c <= 'z') || c == '_' || c == '-') { return "{x}" }
+    }
+    if dots > 0 && !(part.ends_with(".json") || part.ends_with(".xml") || part.ends_with(".txt") || part.ends_with(".php") || part.ends_with(".html")) {
+        return "{x}"
+    }
+    part.clone()
+}
+
+/// The words after which a segment is somebody's or some place's name.
+priv fn names_follow(word: str) -> bool {
+    let words: Vec<str> = [
+        "player", "players", "clan", "clans", "user", "users", "u", "profile", "profiles", "account", "member", "members",
+        "team", "teams", "giocatore", "giocatori", "utente", "station", "stations", "stazione", "stazioni", "gare", "gares",
+        "bahnhof", "estacion", "stacja", "comune", "comuni", "commune", "city", "citta",
+    ]
+    words.contains(word.clone())
+}
+
+priv fn verb(word: str) -> bool {
+    let words: Vec<str> = ["search", "list", "top", "new", "all", "me", "stats", "history", "live"]
+    words.contains(word.clone())
+}
+
+/// Whether the word at `depth` may be a name when many different ones share its place.
+priv fn may_be_name(segments: [str], depth: u64) -> bool {
+    let word = segments[depth]
+    if word.len() <= 2 || word.starts_with("{") { return false }
+    let first: u64 = if segments[0].len() == 2 { 1 } else { 0 }
+    depth > first || word.contains("-") || word.contains("_")
+}
+
+priv fn prefix_of(segments: [str], depth: u64) -> str {
+    let out = ""
+    for i in 0..depth {
+        out.push("/")
+        out.push(segments[i])
+    }
+    out
+}
+
+/// Replaces by `{x}` the words of every place that holds more than `FAN_OUT` of them.
+/// `collapsed` remembers those places from one run to the next, so a route keeps its name.
+pub fn collapse_names(mut routes: Vec<Vec<str>>, mut collapsed: Vec<str>) {
+    for depth in 0..MAX_SEGMENTS {
+        let places: Map<str, Vec<str>> = Map.new()
+        for segments in routes {
+            if segments.len() <= depth || !may_be_name(segments, depth) { continue }
+            let prefix = prefix_of(segments, depth)
+            let words = places.get_cloned(prefix.clone()) ?? []
+            if words.len() > FAN_OUT || words.contains(segments[depth].clone()) { continue }
+            words.push(segments[depth].clone())
+            if words.len() > FAN_OUT && !collapsed.contains(prefix.clone()) { collapsed.push(prefix.clone()) }
+            places.insert(prefix, words)
+        }
+        for segments in mut routes {
+            if segments.len() <= depth || !may_be_name(segments, depth) { continue }
+            if collapsed.contains(prefix_of(segments, depth)) { segments[depth] = "{x}" }
+        }
+    }
+}
+
+pub fn route_text(segments: [str]) -> str {
+    if segments.len == 0 { return "/" }
+    prefix_of(segments, segments.len)
+}

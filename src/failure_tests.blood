@@ -1,0 +1,63 @@
+//! Sources that do not answer, and files that are broken.
+namespace tardigrade
+
+priv const TWO: str = r#"{"hosts": [
+  {"name": "gone", "sources": [{"kind": "redis", "site": "s", "container": "r"}]},
+  {"name": "here", "ssh": "local", "sources": [{"kind": "redis", "site": "s", "container": "r"}]}
+]}"#
+
+priv const SLOW: str = r#"[[1,1798700000,2000000,["GET","a"],"x",""]]"#
+
+test "a host that does not answer is listed as not read and repeats nothing" {
+    let config = config_of(TWO)
+    let good = [Answer.Text { text: marked(0, SLOW, 0) }, Answer.Text { text: marked(0, SLOW, 0) }]
+    let (_, memory) = assemble(config, good, Memory {}, 1798700100, 1)
+    let answers = [Answer.Lost { why: "nessuna risposta entro 25 s" }, Answer.Text { text: marked(0, "[]", 0) }]
+    let (report, next) = assemble(config, answers, move memory, 1798700700, 1)
+    assert report.voci.len() == 0
+    assert !report.fonti[0].ok && report.fonti[0].errore == .Some("nessuna risposta entro 25 s")
+    assert report.fonti[0].letto_il is .None
+    assert report.fonti[1].ok
+    assert next.sources[0].at == 1798700100
+}
+
+test "a source whose command failed, or was cut, is not read" {
+    let config = config_of(TWO)
+    let answers = [Answer.Text { text: marked(0, "", 5) }, Answer.Text { text: "" }]
+    let (report, _) = assemble(config, answers, Memory {}, 1798700700, 1)
+    assert report.fonti[0].errore == .Some("redis: lettura non riuscita (codice 5)")
+    assert report.fonti[1].errore == .Some("lettura interrotta")
+}
+
+test "a broken state file is an empty state, and writing replaces the file whole" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/s")?
+        let path = "/s/state.json"
+        assert load_memory(path).items.len() == 0
+        std.sys.write_text(path, "{\"version\": 1, \"items\": [")?
+        assert load_memory(path).items.len() == 0
+        write_atomic(path, std.json.encode(Memory { items: [Item { id: "a" }] }), 0o600)?
+        assert load_memory(path).items.len() == 1
+        assert std.sys.Fs.list("/s")?.len() == 1
+    }
+}
+
+test "a host that hangs is cut, and one that fails is not read" {
+    provide { std.sys.Host } {
+    let host = HostSpec { name: "h", ssh: "local", sources: [] }
+    let fine = host_command(host, "printf 'x' | gzip")
+    let broken = host_command(host, "exit 255")
+    let got = std.sys.run_capture_batch([fine, broken], 2)?
+    assert answer_of(got[0].clone()) is .Text(_)
+    assert answer_of(got[1].clone()) is .Lost(_)
+    }
+}
+
+test "names that would reach the shell are refused" {
+    let bad = [
+        r#"{"hosts": [{"name": "-oProxyCommand=x", "sources": []}]}"#,
+        r#"{"hosts": [{"name": "h", "sources": [{"kind": "redis", "site": "s", "container": "a; rm x"}]}]}"#,
+        r#"{"hosts": [{"name": "h", "sources": [{"kind": "pagine", "site": "s", "path": "/a'$$(x)"}]}]}"#,
+    ]
+    for text in bad { assert (try parse_config(text)) is .Err(_) }
+}

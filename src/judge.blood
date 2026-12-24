@@ -1,0 +1,137 @@
+//! The thresholds, in one place, and what to say about a measure that crosses them.
+namespace tardigrade
+
+@derive(std.Json)
+pub struct Thresholds {
+    /// A query is slow from this mean, with at least `query_min_calls`.
+    query_warn_ms: f64 = 1000.0
+    query_crit_ms: f64 = 5000.0
+    query_min_calls: u64 = 5
+    /// ... or from this many times its usual mean, above a floor.
+    query_warn_ratio: f64 = 2.0
+    query_warn_ratio_ms: f64 = 200.0
+    query_crit_ratio: f64 = 4.0
+    query_crit_ratio_ms: f64 = 1000.0
+    query_crit_share_pct: f64 = 10.0
+    /// A slow log holds only slow operations, so what counts is how many there are in a window.
+    /// The floor drops the quick entries of a log with a low threshold (redis logs from 10 ms).
+    slow_only_warn_calls: u64 = 5
+    slow_only_warn_ms: f64 = 100.0
+    slow_only_crit_calls: u64 = 20
+    slow_only_crit_ms: f64 = 5000.0
+    /// A page is slow from this p95, with at least this many requests.
+    page_warn_p95_ms: f64 = 2000.0
+    page_warn_requests: u64 = 20
+    page_crit_p95_ms: f64 = 5000.0
+    page_crit_requests: u64 = 50
+    page_crit_ratio: f64 = 4.0
+    page_crit_ratio_ms: f64 = 2000.0
+    connections_warn_pct: f64 = 70.0
+    connections_crit_pct: f64 = 85.0
+    stats_rows: u64 = 50_000
+    stats_changed_pct: f64 = 20.0
+}
+
+@derive(Copy, std.Eq)
+pub enum State { Ok, Warning, Critical }
+
+pub fn state_name(s: State) -> str {
+    match s {
+        .Ok => "ok",
+        .Warning => "attenzione",
+        .Critical => "critico",
+    }
+}
+
+pub struct Verdict {
+    state: State
+    reason: str
+    advice: Option<str>
+}
+
+/// `ratio` is how many times the usual value of the same measure, when the history is long enough.
+pub fn judge(m: Measure, ratio: Option<f64>, t: Thresholds) -> Verdict {
+    let (state, reason) = match m.genre {
+        .Query => if m.slow_only { judge_slow_log(m, t) } else { judge_query(m, ratio, t) },
+        .Endpoint => judge_endpoint(m, ratio, t),
+        .Connections => judge_connections(m, t),
+        .Statistics => (State.Warning, if m.never_analyzed {
+            "mai analizzata: ${grouped(m.rows)} righe"
+        } else {
+            "${percent(m.changed, m.rows)}% di ${grouped(m.rows)} righe cambiate dall'ultima analisi"
+        }),
+    }
+    let advice: Option<str> = if state == .Ok { .None } else { .Some(advice_for(m)) }
+    Verdict { state, reason, advice }
+}
+
+priv fn percent(part: u64, whole: u64) -> u64 {
+    if whole == 0 { 0 } else { part * 100 / whole }
+}
+
+priv fn judge_query(m: Measure, ratio: Option<f64>, t: Thresholds) -> (State, str) {
+    let mean = m.mean_ms ?? 0.0
+    let calls = m.calls ?? 0
+    let share = m.share_pct ?? 0.0
+    let times = ratio ?? 0.0
+    let enough = calls >= t.query_min_calls
+    let absolute = "media ${duration_text(mean)} su ${calls} chiamate"
+    if enough && mean >= t.query_crit_ms { return (.Critical, absolute) }
+    if times >= t.query_crit_ratio && mean >= t.query_crit_ratio_ms && share >= t.query_crit_share_pct {
+        return (.Critical, "${decimal(times)} volte più lenta del solito, ${decimal(share)}% del tempo del database")
+    }
+    if enough && mean >= t.query_warn_ms { return (.Warning, absolute) }
+    if times >= t.query_warn_ratio && mean >= t.query_warn_ratio_ms {
+        return (.Warning, "${decimal(times)} volte più lenta del solito")
+    }
+    (.Ok, "nella norma")
+}
+
+priv fn judge_slow_log(m: Measure, t: Thresholds) -> (State, str) {
+    let mean = m.mean_ms ?? 0.0
+    let calls = m.calls ?? 0
+    let times: str = if calls == 1 { "volta lenta" } else { "volte lenta" }
+    let text = "${calls} ${times} in ${(m.window_s + 30) / 60} minuti, in media ${duration_text(mean)}"
+    if calls >= t.slow_only_crit_calls && mean >= t.slow_only_crit_ms { return (.Critical, text) }
+    if calls >= t.slow_only_warn_calls && mean >= t.slow_only_warn_ms { return (.Warning, text) }
+    (.Ok, text)
+}
+
+priv fn judge_endpoint(m: Measure, ratio: Option<f64>, t: Thresholds) -> (State, str) {
+    let p95 = m.p95_ms ?? 0.0
+    let requests = m.calls ?? 0
+    let times = ratio ?? 0.0
+    let absolute = "p95 ${duration_text(p95)} su ${requests} richieste"
+    if requests >= t.page_crit_requests && p95 >= t.page_crit_p95_ms { return (.Critical, absolute) }
+    if times >= t.page_crit_ratio && p95 >= t.page_crit_ratio_ms {
+        return (.Critical, "${decimal(times)} volte più lenta del solito, p95 ${duration_text(p95)}")
+    }
+    if requests >= t.page_warn_requests && p95 >= t.page_warn_p95_ms { return (.Warning, absolute) }
+    (.Ok, "nella norma")
+}
+
+priv fn judge_connections(m: Measure, t: Thresholds) -> (State, str) {
+    let pct = m.share_pct ?? 0.0
+    let text = "${m.calls ?? 0} connessioni su ${m.rows} (${std.f64.round(pct).to_u64()}%)"
+    if pct >= t.connections_crit_pct { return (.Critical, text) }
+    if pct >= t.connections_warn_pct { return (.Warning, text) }
+    (.Ok, text)
+}
+
+priv fn advice_for(m: Measure) -> str {
+    match m.genre {
+        .Query => if m.plan.contains("COLLSCAN") { "manca un indice: la raccolta viene letta tutta" } else { "guardare il piano della query" },
+        .Endpoint => "guardare cosa fa la pagina sul server: query e chiamate esterne",
+        .Connections => "cercare connessioni lasciate aperte o alzare il massimo",
+        .Statistics => "eseguire ANALYZE sulla tabella",
+    }
+}
+
+/// Why a source could not be read, from the exit status of its commands.
+pub fn status_text(status: i64, what: str) -> str {
+    if status == 3 { return "contenitore fermo o assente" }
+    if status == 4 { return "log assente" }
+    if status == 124 { return "oltre il tempo concesso" }
+    if status < 0 { return "lettura interrotta" }
+    "${what}: lettura non riuscita (codice ${status})"
+}

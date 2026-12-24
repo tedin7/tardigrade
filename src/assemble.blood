@@ -1,0 +1,169 @@
+//! From what the hosts answered to the output file and the next state. No effects: tests call it.
+namespace tardigrade
+
+/// What one host gave back: the text of its script, or why there is none.
+pub enum Answer {
+    Text { text: str }
+    Lost { why: str }
+}
+
+/// Causes of one source whose history is kept, the heaviest first.
+const HISTORY_PER_SOURCE: u64 = 100
+
+struct Book {
+    at: Map<str, u64>
+    items: Vec<Item>
+}
+
+priv fn book_of(move items: Vec<Item>) -> Book {
+    let at: Map<str, u64> = Map.new()
+    for i in 0..items.len() { at.insert(items[i].id.clone(), i) }
+    Book { at, items }
+}
+
+priv fn read_source(spec: SourceSpec, answer: Answer, index: u64, memory: SourceMemory, now: i64, t: Thresholds) -> Reading {
+    if spec.no_times { return Reading { note: .Some("log senza tempi"), unread: true, memory: memory.clone() } }
+    let text = match answer {
+        .Text { text } => text.clone(),
+        .Lost { why } => return failed(memory, why),
+    }
+    let all = sections(text)
+    let .Some(body) = section_of(all, index) else { return failed(memory, "lettura interrotta") }
+    let status = status_of(all, index) ?? -1
+    if spec.kind == "postgres" {
+        if status != 0 { return failed(memory, status_text(status, "psql")) }
+        return read_postgres(body, memory, now, spec, t)
+    }
+    if spec.kind == "clickhouse" { return read_clickhouse(body, status, memory, now, spec) }
+    if spec.kind == "mongo" {
+        if status != 0 { return failed(memory, status_text(status, "mongo")) }
+        return read_mongo(body, memory, now, spec)
+    }
+    if spec.kind == "redis" { return read_redis(body, status, memory, now, spec) }
+    read_pages(body, status, memory, now, spec)
+}
+
+/// The report and the state the next run starts from. `answers` follows `config.hosts`.
+pub fn assemble(config: Config, answers: [Answer], move memory: Memory, now: i64, elapsed_ms: u64) -> (Report, Memory) {
+    let Memory { sources: old, items, .. } = move memory
+    let book = book_of(move items)
+    let fonti: Vec<Fonte> = []
+    let voci: Vec<Voce> = []
+    let sources: Vec<SourceMemory> = []
+    for h in 0..config.hosts.len() {
+        let host = config.hosts[h]
+        for i in 0..host.sources.len() {
+            let spec = host.sources[i]
+            let id = source_id(host, spec)
+            let reading = read_source(spec, answers[h], i, memory_of(old, id), now, config.thresholds)
+            let fonte = fonte_of(id, host, spec, reading, now)
+            let mine = judge_source(fonte, reading.measures, mut book, now, config.thresholds)
+            for v in move worth_showing(move mine) { voci.push(v) }
+            sources.push(reading.memory.clone())
+            fonti.push(fonte)
+        }
+    }
+    let Book { items: all, .. } = move book
+    let kept = [item.clone() for item in all if now - item.seen <= FORGET_AFTER]
+    let report = Report { generato: stamp(now), durata_ms: elapsed_ms, fonti, voci: capped(move voci) }
+    (report, Memory { sources, items: kept })
+}
+
+priv fn fonte_of(id: str, host: HostSpec, spec: SourceSpec, reading: Reading, now: i64) -> Fonte {
+    Fonte {
+        id: id.clone(),
+        macchina: host.name.clone(),
+        sito: spec.site.clone(),
+        tipo: spec.kind.clone(),
+        ok: reading.ok,
+        errore: reading.error.clone(),
+        letto_il: if reading.ok && !reading.unread { .Some(stamp(now)) } else { .None },
+        finestra_s: reading.window_s,
+        nota: reading.note.clone(),
+    }
+}
+
+/// The measures of one source as entries, updating what is remembered of each.
+priv fn judge_source(fonte: Fonte, measures: [Measure], mut book: Book, now: i64, t: Thresholds) -> Vec<Voce> {
+    let order = by_time(measures)
+    let out: Vec<Voce> = []
+    for rank in 0..order.len() {
+        let m = measures[order[rank]]
+        let id = fingerprint(fonte.id, genre_name(m.genre), m.identity)
+        let item = if book.at.get_cloned(id.clone()) is .Some(i) { book.items[i].clone() } else { Item { id: id.clone() } }
+        let voce = judge_one(fonte, m, mut item, now, t)
+        if rank < HISTORY_PER_SOURCE || voce.stato != "ok" { keep(mut book, move item) }
+        out.push(voce)
+    }
+    out
+}
+
+priv fn keep(mut book: Book, move item: Item) {
+    if book.at.get_cloned(item.id.clone()) is .Some(i) {
+        book.items[i] = item
+    } else {
+        book.at.insert(item.id.clone(), book.items.len())
+        book.items.push(item)
+    }
+}
+
+/// Positions of `measures`, the one that took most time first.
+priv fn by_time(measures: [Measure]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..measures.len { order.push(i) }
+    order.sort_by { a, b =>
+        let x = measures[a].total_s ?? 0.0
+        let y = measures[b].total_s ?? 0.0
+        if x > y { .Less } else if x < y { .Greater } else { .Equal }
+    }
+    order
+}
+
+/// The value history compares: the mean of a query, the p95 of a page.
+priv fn compared(m: Measure) -> Option<f64> {
+    match m.genre {
+        .Query => m.mean_ms,
+        .Endpoint => m.p95_ms,
+        .Connections => .None,
+        .Statistics => .None,
+    }
+}
+
+priv fn judge_one(fonte: Fonte, m: Measure, mut item: Item, now: i64, t: Thresholds) -> Voce {
+    let hour = now.div_floor(3600)
+    let before = usual(item, hour)
+    let value = compared(m)
+    let ratio: Option<f64> = .None
+    if value is .Some(v) {
+        if before is .Some(b) { if b > 0.0 { ratio = .Some(v / b) } }
+    }
+    let verdict = judge(m, ratio, t)
+    if value is .Some(v) { record(mut item, hour, v, m.calls ?? 1) }
+    set_state(mut item, state_name(verdict.state), now)
+    Voce {
+        id: item.id.clone(),
+        fonte: fonte.id.clone(),
+        sito: fonte.sito.clone(),
+        tipo: fonte.tipo.clone(),
+        genere: genre_name(m.genre),
+        titolo: m.title.clone(),
+        chiamate: m.calls,
+        media_ms: rounded(m.mean_ms),
+        p95_ms: rounded(m.p95_ms),
+        max_ms: rounded(m.max_ms),
+        totale_s: rounded(m.total_s),
+        quota_pct: rounded(m.share_pct),
+        prima_ms: rounded(before),
+        volte: rounded(ratio),
+        solo_lente: m.slow_only,
+        stato: state_name(verdict.state),
+        motivo: verdict.reason.clone(),
+        consiglio: verdict.advice.clone(),
+        dal: stamp(item.since),
+        andamento: series(item, hour),
+    }
+}
+
+priv fn rounded(x: Option<f64>) -> Option<f64> {
+    if x is .Some(v) { .Some(round1(v)) } else { .None }
+}

@@ -1,0 +1,20 @@
+//! What the other test files share.
+namespace tardigrade
+
+priv fn config_of(text: str) -> Config {
+    match (try parse_config(text)) {
+        .Ok(config) => config,
+        .Err(e) => {
+            dbg(e.text)
+            assert false
+            Config { hosts: [] }
+        },
+    }
+}
+
+/// A source's piece of a host's answer, as the script frames it.
+priv fn marked(index: u64, body: str, status: i64) -> str {
+    let mark: Vec<u8> = [30]
+    let m = std.text.from_utf8_lossy(mark)
+    "${m}S ${index}\n${body}\n${m}E ${index} ${status}\n"
+}

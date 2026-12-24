@@ -1,0 +1,88 @@
+//! The output file, in the names the dashboard reads.
+namespace tardigrade
+
+@derive(std.Json)
+pub struct Fonte {
+    id: str
+    macchina: str
+    sito: str
+    tipo: str
+    ok: bool
+    errore: Option<str>
+    letto_il: Option<str>
+    finestra_s: Option<u64>
+    nota: Option<str>
+}
+
+@derive(std.Json)
+pub struct Voce {
+    id: str
+    fonte: str
+    sito: str
+    tipo: str
+    genere: str
+    titolo: str
+    chiamate: Option<u64>
+    media_ms: Option<f64>
+    p95_ms: Option<f64>
+    max_ms: Option<f64>
+    totale_s: Option<f64>
+    quota_pct: Option<f64>
+    prima_ms: Option<f64>
+    volte: Option<f64>
+    /// `chiamate`, `media_ms` and `totale_s` count only the operations the server logged as slow.
+    solo_lente: bool
+    stato: str
+    motivo: str
+    consiglio: Option<str>
+    dal: str
+    andamento: Vec<Option<f64>>
+}
+
+@derive(std.Json)
+pub struct Report {
+    versione: u64 = 1
+    generato: str
+    durata_ms: u64
+    fonti: Vec<Fonte>
+    voci: Vec<Voce>
+}
+
+/// Most entries in the file, and most `ok` entries of one source.
+const VOCI_MAX: u64 = 400
+const OK_PER_SOURCE: u64 = 5
+
+priv fn weight(v: Voce) -> (u64, f64) {
+    let rank: u64 = if v.stato == "critico" { 2 } else if v.stato == "attenzione" { 1 } else { 0 }
+    (rank, v.totale_s ?? 0.0)
+}
+
+/// Heaviest first: state, then time taken.
+priv fn heavier(a: Voce, b: Voce) -> std.Ordering {
+    let (ra, ta) = weight(a)
+    let (rb, tb) = weight(b)
+    if ra > rb { return .Less }
+    if ra < rb { return .Greater }
+    if ta > tb { .Less } else if ta < tb { .Greater } else { .Equal }
+}
+
+/// Every warning and critical entry of one source, and the `ok` ones that weigh most.
+pub fn worth_showing(move voci: Vec<Voce>) -> Vec<Voce> {
+    voci.sort_by { a, b => heavier(a, b) }
+    let out: Vec<Voce> = []
+    let fine: u64 = 0
+    for v in voci {
+        if v.stato == "ok" {
+            if fine == OK_PER_SOURCE || v.totale_s is .None { continue }
+            fine += 1
+        }
+        out.push(v.clone())
+    }
+    out
+}
+
+pub fn capped(move voci: Vec<Voce>) -> Vec<Voce> {
+    voci.sort_by { a, b => heavier(a, b) }
+    if voci.len() > VOCI_MAX { voci.truncate(VOCI_MAX) }
+    voci
+}

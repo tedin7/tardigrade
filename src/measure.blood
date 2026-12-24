@@ -1,0 +1,145 @@
+//! What one window says about one cause, before it is judged.
+namespace tardigrade
+
+@derive(Copy, std.Eq)
+pub enum Genre { Query, Endpoint, Connections, Statistics }
+
+pub fn genre_name(g: Genre) -> str {
+    match g {
+        .Query => "query",
+        .Endpoint => "endpoint",
+        .Connections => "connessioni",
+        .Statistics => "statistiche",
+    }
+}
+
+pub struct Measure {
+    genre: Genre
+    /// Normalized text: the same cause gives the same one.
+    identity: str
+    title: str
+    calls: Option<u64> = .None
+    mean_ms: Option<f64> = .None
+    p95_ms: Option<f64> = .None
+    max_ms: Option<f64> = .None
+    total_s: Option<f64> = .None
+    /// Share of the source's time, or of the connections in use.
+    share_pct: Option<f64> = .None
+    /// Rows of a table and how many changed since its last analysis.
+    rows: u64 = 0
+    changed: u64 = 0
+    /// Plan of a mongo operation.
+    plan: str = ""
+    /// A table nobody ever analyzed.
+    never_analyzed: bool = false
+    /// The source logs only operations that were already slow: `calls` and `mean_ms` count those alone.
+    slow_only: bool = false
+    window_s: u64 = 0
+}
+
+/// Measures taken from a slow log. No share: the time of all the other calls is unknown.
+pub fn of_slow_log(move measures: Vec<Measure>, window_s: u64) -> Vec<Measure> {
+    for m in mut measures {
+        m.slow_only = true
+        m.window_s = window_s
+        m.share_pct = .None
+    }
+    measures
+}
+
+/// The result of one source in one run.
+pub struct Reading {
+    ok: bool = true
+    error: Option<str> = .None
+    note: Option<str> = .None
+    window_s: Option<u64> = .None
+    measures: Vec<Measure> = []
+    /// The source answered but nothing could be read: it is not stamped as read.
+    unread: bool = false
+    /// What the next run starts from.
+    memory: SourceMemory
+}
+
+pub fn failed(memory: SourceMemory, error: str) -> Reading {
+    Reading { ok: false, error: .Some(error.clone()), memory: memory.clone() }
+}
+
+/// Calls, time and worst case of one cause, added up line by line.
+pub struct Sum {
+    identity: str
+    title: str
+    calls: u64 = 0
+    total_ms: f64 = 0.0
+    p95_ms: Option<f64> = .None
+    max_ms: Option<f64> = .None
+    plan: str = ""
+}
+
+pub struct Sums {
+    at: Map<str, u64>
+    list: Vec<Sum>
+}
+
+pub fn Sums.new() -> Sums {
+    Sums { at: Map.new(), list: [] }
+}
+
+pub fn add(mut sums: Sums, move one: Sum) {
+    if sums.at.get_cloned(one.identity.clone()) is .Some(i) {
+        let kept = sums.list[i].calls
+        sums.list[i].calls = kept + one.calls
+        sums.list[i].total_ms += one.total_ms
+        sums.list[i].p95_ms = larger(sums.list[i].p95_ms, one.p95_ms)
+        sums.list[i].max_ms = larger(sums.list[i].max_ms, one.max_ms)
+        if one.plan.contains("COLLSCAN") { sums.list[i].plan = one.plan.clone() }
+    } else {
+        sums.at.insert(one.identity.clone(), sums.list.len())
+        sums.list.push(one)
+    }
+}
+
+priv fn larger(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(if x > y { x } else { y })
+}
+
+/// Database causes as measures, each with its share of the time they took together.
+/// Those with one of `ignore` in their text are not the site's work.
+pub fn query_measures(move sums: Sums, ignore: [str]) -> Vec<Measure> {
+    let Sums { list, .. } = move sums
+    let kept = [s.clone() for s in list if s.calls > 0 && !ignored(s.identity, ignore)]
+    let all: f64 = 0.0
+    for s in kept { all += s.total_ms }
+    let out: Vec<Measure> = []
+    for s in kept {
+        out.push(Measure {
+            genre: .Query,
+            identity: s.identity.clone(),
+            title: s.title.clone(),
+            calls: .Some(s.calls),
+            mean_ms: .Some(s.total_ms / s.calls.to_f64()),
+            p95_ms: s.p95_ms,
+            max_ms: s.max_ms,
+            total_s: .Some(s.total_ms / 1000.0),
+            share_pct: .Some(if all > 0.0 { s.total_ms * 100.0 / all } else { 0.0 }),
+            plan: s.plan.clone(),
+        })
+    }
+    out
+}
+
+pub fn ignored(text: str, ignore: [str]) -> bool {
+    for part in ignore {
+        if text.contains(part) { return true }
+    }
+    false
+}
+
+/// Longest title shown.
+const TITLE_MAX: u64 = 180
+
+pub fn query_sum(text: str, calls: u64, total_ms: f64) -> Sum {
+    let scrubbed = scrub_sql(text)
+    Sum { identity: query_identity(scrubbed), title: shorten(scrubbed, TITLE_MAX), calls, total_ms }
+}

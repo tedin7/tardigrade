@@ -1,0 +1,38 @@
+//! What counts as a request of the window.
+namespace tardigrade
+
+priv const LOG: str = r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [{"kind": "pagine", "site": "s", "name": "web", "path": "/a.log"}]}]}"#
+
+/// `count` requests of one kind: time written, status, bot mark and path.
+priv fn lines(count: u64, at: str, status: u64, bot: u64, path: str) -> str {
+    let out = ""
+    for _ in 0..count { out.push("L\t${at}\t${status}\t100\t${bot}\t${path}\n") }
+    out
+}
+
+test "bots, abandoned requests, sockets and lines from before the window are not pages" {
+    // 2026-12-25T00:00:00Z is the start of this run.
+    let now: i64 = 1798156800
+    let body = lines(5, "25/Dec/2026:00:59:00 +0100", 200, 0, "/nginx-time")
+    body.push(lines(5, "2026-12-24T23:58:00+00:00", 200, 0, "/iso-time"))
+    body.push(lines(5, "2026-12-24T20:00:00+00:00", 200, 0, "/old"))
+    body.push(lines(5, "", 200, 1, "/bot"))
+    body.push(lines(5, "", 499, 0, "/left"))
+    body.push(lines(5, "", 101, 0, "/socket"))
+    body.push(lines(5, "", 200, 0, "/ws/live-feed"))
+    body.push(lines(4, "", 200, 0, "/rare"))
+    let (report, _) = assemble(config_of(LOG), [Answer.Text { text: marked(0, body, 0) }], Memory {}, now, 1)
+    let titles = [v.titolo.clone() for v in report.voci]
+    titles.sort()
+    assert titles == ["/iso-time", "/nginx-time"]
+    assert report.generato == "2026-12-25T00:00:00Z"
+}
+
+test "a first read that starts inside the window says it is partial" {
+    let now: i64 = 1798156800
+    for (at, note) in [("2026-12-24T23:55:00+00:00", "troppe righe: finestra letta in parte"), ("2026-12-24T23:40:00+00:00", "")] {
+        let body = "P\n${lines(5, at, 200, 0, "/a")}"
+        let (report, _) = assemble(config_of(LOG), [Answer.Text { text: marked(0, body, 0) }], Memory {}, now, 1)
+        assert (report.fonti[0].nota ?? "") == note
+    }
+}
