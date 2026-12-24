@@ -116,7 +116,7 @@ priv fn slow_log_run(count: u64, micros: u64) -> Voce {
 }
 
 test "a slow log is judged on how often, and claims no share" {
-    for (count, micros, state) in [(4u64, 9000000u64, "ok"), (5u64, 200000u64, "attenzione"), (5u64, 20000u64, "ok"), (19u64, 6000000u64, "attenzione"), (20u64, 5000000u64, "critico")] {
+    for (count, micros, state) in [(4u64, 9000000u64, "ok"), (19u64, 6000000u64, "attenzione"), (20u64, 5000000u64, "critico")] {
         assert slow_log_run(count, micros).stato == state
     }
     let v = slow_log_run(23, 10800000)

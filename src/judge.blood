@@ -19,6 +19,9 @@ pub struct Thresholds {
     slow_only_warn_ms: f64 = 100.0
     slow_only_crit_calls: u64 = 20
     slow_only_crit_ms: f64 = 5000.0
+    /// A key store logs from a few milliseconds: under this mean it takes many slow commands to matter.
+    redis_quick_ms: f64 = 1000.0
+    redis_quick_calls: u64 = 50
     /// A page is slow from this p95, with at least this many requests.
     page_warn_p95_ms: f64 = 2000.0
     page_warn_requests: u64 = 20
@@ -77,11 +80,11 @@ priv fn judge_query(m: Measure, ratio: Option<f64>, t: Thresholds) -> (State, st
     let enough = calls >= t.query_min_calls
     let absolute = "media ${duration_text(mean)} su ${calls} chiamate"
     if enough && mean >= t.query_crit_ms { return (.Critical, absolute) }
-    if times >= t.query_crit_ratio && mean >= t.query_crit_ratio_ms && share >= t.query_crit_share_pct {
+    if enough && times >= t.query_crit_ratio && mean >= t.query_crit_ratio_ms && share >= t.query_crit_share_pct {
         return (.Critical, "${decimal(times)} volte più lenta del solito, ${decimal(share)}% del tempo del database")
     }
     if enough && mean >= t.query_warn_ms { return (.Warning, absolute) }
-    if times >= t.query_warn_ratio && mean >= t.query_warn_ratio_ms {
+    if enough && times >= t.query_warn_ratio && mean >= t.query_warn_ratio_ms {
         return (.Warning, "${decimal(times)} volte più lenta del solito")
     }
     (.Ok, "nella norma")
@@ -93,7 +96,12 @@ priv fn judge_slow_log(m: Measure, t: Thresholds) -> (State, str) {
     let times: str = if calls == 1 { "volta lenta" } else { "volte lenta" }
     let text = "${calls} ${times} in ${(m.window_s + 30) / 60} minuti, in media ${duration_text(mean)}"
     if calls >= t.slow_only_crit_calls && mean >= t.slow_only_crit_ms { return (.Critical, text) }
-    if calls >= t.slow_only_warn_calls && mean >= t.slow_only_warn_ms { return (.Warning, text) }
+    let often = if m.command {
+        calls >= t.redis_quick_calls || calls >= t.slow_only_warn_calls && mean >= t.redis_quick_ms
+    } else {
+        calls >= t.slow_only_warn_calls && mean >= t.slow_only_warn_ms
+    }
+    if often { return (.Warning, text) }
     (.Ok, text)
 }
 
@@ -103,7 +111,7 @@ priv fn judge_endpoint(m: Measure, ratio: Option<f64>, t: Thresholds) -> (State,
     let times = ratio ?? 0.0
     let absolute = "p95 ${duration_text(p95)} su ${requests} richieste"
     if requests >= t.page_crit_requests && p95 >= t.page_crit_p95_ms { return (.Critical, absolute) }
-    if times >= t.page_crit_ratio && p95 >= t.page_crit_ratio_ms {
+    if requests >= t.page_warn_requests && times >= t.page_crit_ratio && p95 >= t.page_crit_ratio_ms {
         return (.Critical, "${decimal(times)} volte più lenta del solito, p95 ${duration_text(p95)}")
     }
     if requests >= t.page_warn_requests && p95 >= t.page_warn_p95_ms { return (.Warning, absolute) }
@@ -135,7 +143,7 @@ priv fn advice_for(m: Measure) -> str {
 
 /// Why a source could not be read, from the exit status of its commands.
 pub fn status_text(status: i64, what: str) -> str {
-    if status == 3 { return "contenitore fermo o assente" }
+    if status == 90 { return "contenitore fermo o assente" }
     if status == 4 { return "log assente" }
     if status == 124 { return "oltre il tempo concesso" }
     if status < 0 { return "lettura interrotta" }

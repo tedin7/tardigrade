@@ -13,33 +13,49 @@ struct PgRows {
     /// `queryid, calls, total_ms, text` of each query.
     queries: Vec<str> = []
     tables: Vec<str> = []
+    unread_databases: u64 = 0
 }
+
+/// Queries whose counters are kept, the heaviest first, besides those that have a text.
+const COUNTERS_MAX: u64 = 1500
 
 pub fn read_postgres(body: str, memory: SourceMemory, now: i64, spec: SourceSpec, limits: Thresholds) -> Reading {
     let rows = pg_rows(body)
     let reading = Reading { memory: memory.clone() }
     let next = memory.clone()
     next.at = now
+    // Asked for and not answered: nothing of this source is moved on.
+    if rows.extension && !rows.counted { return failed(memory, "pg_stat_statements non letto") }
     if rows.counted {
         let previous = counters_of(memory.counters)
         let age = now - memory.at
-        let comparable = memory.at > 0 && age <= WINDOW_MAX && memory.counters.len() > 0
+        let comparable = memory.counted && age <= WINDOW_MAX
         let reset = memory.reset != rows.reset
         next.reset = rows.reset
-        next.counters = counter_text(rows.queries)
+        let (counters, partial) = counter_text(rows.queries)
+        next.counters = counters
+        next.partial = partial
+        next.counted = true
         if !comparable {
-            reading.note = .Some("primo giro: le query si misurano dal prossimo")
+            reading.note = .Some(if memory.counted {
+                "troppo tempo dall'ultima lettura: le query si misurano dal prossimo giro"
+            } else {
+                "primo giro: le query si misurano dal prossimo"
+            })
         } else if reset {
             reading.note = .Some("contatori azzerati: finestra saltata")
         } else {
             reading.window_s = .Some(age.to_u64())
-            reading.measures = query_measures(move window_sums(rows.queries, previous), spec.ignore)
+            reading.measures = query_measures(move window_sums(rows.queries, previous, memory.partial), spec.ignore)
         }
-    } else if !rows.extension {
-        reading.note = .Some("senza pg_stat_statements")
     } else {
-        reading.note = .Some("pg_stat_statements non letto")
+        reading.note = .Some("senza pg_stat_statements")
+        next.counted = false
         next.counters = ""
+    }
+    if rows.unread_databases > 0 {
+        let lost = "statistiche non lette in ${rows.unread_databases} database"
+        reading.note = .Some(if reading.note is .Some(n) { "${n}; ${lost}" } else { lost })
     }
     reading.memory = next
     push_connections(mut reading.measures, rows)
@@ -65,18 +81,26 @@ priv fn pg_rows(body: str) -> PgRows {
             rows.reset = (try std.num.parse_i64(f[1])).ok() ?? 0
         } else if f[0] == "K" {
             rows.counted = true
+        } else if f[0] == "F" {
+            rows.unread_databases += 1
         }
     }
     rows
 }
 
-priv fn counter_text(queries: [str]) -> str {
+/// The counters to keep, and whether some query was left out.
+priv fn counter_text(queries: [str]) -> (str, bool) {
     let out = ""
-    for line in queries {
-        let f = line.split("\t")
-        out.push("${f[1]} ${f[2]} ${f[3]}\n")
+    let left = false
+    for i in 0..queries.len {
+        let f = queries[i].split("\t")
+        if i < COUNTERS_MAX || f.len() > 4 && f[4].len() > 0 {
+            out.push("${f[1]} ${f[2]} ${f[3]}\n")
+        } else {
+            left = true
+        }
     }
-    out
+    (out, left)
 }
 
 priv fn counters_of(text: str) -> Map<str, Counter> {
@@ -89,12 +113,14 @@ priv fn counters_of(text: str) -> Map<str, Counter> {
 }
 
 /// What each query did since the previous counters. A counter that went down was reset: skipped.
-/// A query absent before did all of its calls in the window.
-priv fn window_sums(queries: [str], previous: Map<str, Counter>) -> Sums {
+/// A query absent before did all of its calls in the window, unless the list before was `partial`.
+priv fn window_sums(queries: [str], previous: Map<str, Counter>, partial: bool) -> Sums {
     let sums = Sums.new()
     for line in queries {
         let f = line.split("\t")
-        let before = previous.get_cloned(f[1].clone()) ?? Counter { calls: 0, total_ms: 0.0 }
+        let known = previous.get_cloned(f[1].clone())
+        if known is .None && partial { continue }
+        let before = known ?? Counter { calls: 0, total_ms: 0.0 }
         let calls = parse_count(f[2])
         // Totals are printed with one decimal: a hair below zero is rounding.
         let spent = parse_ms(f[3]) - before.total_ms

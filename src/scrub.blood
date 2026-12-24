@@ -118,11 +118,13 @@ priv fn dollar(b: [u8], at: u64, mut out: Vec<u8>) -> u64 {
     std.num.min(end + mark.len, b.len)
 }
 
-/// A cache key without what identifies someone: the first word stays, the rest is `*`.
+/// A cache key without what identifies someone: the word before the first `:` stays, the rest is `*`.
+/// A key with no `:` may be a name or a token as a whole.
 pub fn key_pattern(key: str) -> str {
     let parts = key.split(":")
-    let head = if parts.len() > 0 && plain_word(parts[0]) { parts[0].clone() } else { "{x}" }
-    if parts.len() > 1 { "${head}:*" } else { head }
+    if parts.len() < 2 { return "{x}" }
+    let head = if plain_word(parts[0]) { parts[0].clone() } else { "{x}" }
+    "${head}:*"
 }
 
 priv fn plain_word(s: str) -> bool {

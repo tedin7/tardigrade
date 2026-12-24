@@ -4,8 +4,11 @@ namespace tardigrade
 pub fn read_mongo(body: str, memory: SourceMemory, now: i64, spec: SourceSpec) -> Reading {
     let sums = Sums.new()
     let connections: Vec<Measure> = []
+    let cut = false
     for line in body.split("\n") {
-        if line.starts_with("C\t") {
+        if line == "V" {
+            cut = true
+        } else if line.starts_with("C\t") {
             let f = line.split("\t")
             if f.len() == 3 && parse_count(f[2]) > 0 {
                 connections.push(connections_measure(parse_count(f[1]), parse_count(f[2])))
@@ -18,6 +21,7 @@ pub fn read_mongo(body: str, memory: SourceMemory, now: i64, spec: SourceSpec) -
     next.at = now
     let note: str = "solo le operazioni che mongo registra come lente"
     if connections.len() == 0 { note = "${note}; connessioni non lette" }
+    if cut { note = "${note}; finestra letta in parte" }
     let window = window_of(memory, now).to_u64()
     let measures = of_slow_log(query_measures(move sums, spec.ignore), window)
     for m in move connections { measures.push(m) }

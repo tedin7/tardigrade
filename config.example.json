@@ -1,6 +1,7 @@
 {
   "output": "/var/lib/tardigrade/lentezze.json",
   "state": "/var/lib/tardigrade/lentezze-stato.json",
+  "name_words": ["authors"],
   "hosts": [
     {
       "name": "web-1",

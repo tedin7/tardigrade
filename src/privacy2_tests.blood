@@ -1,0 +1,45 @@
+//! Names that a path or a key carries, wherever they hide.
+namespace tardigrade
+
+priv const WEB2: str = r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [{"kind": "pagine", "site": "s", "name": "web", "path": "/a.log"}]}]}"#
+
+priv fn titles_of(config: str, paths: [str]) -> Vec<str> {
+    let body = ""
+    for path in paths {
+        // Slow and asked often: every route is listed, not only the heaviest.
+        for _ in 0..20 { body.push("L\t\t200\t3000\t0\t${path}\n") }
+    }
+    let (report, _) = assemble(config_of(config), [Answer.Text { text: marked(0, body, 0) }], Memory {}, 1798700400, 1)
+    let titles = [v.titolo.clone() for v in report.voci]
+    titles.sort()
+    titles
+}
+
+test "what follows a word about people or secrets is not written" {
+    let paths = ["/it/utenti/mariorossi", "/users/anna", "/de/benutzer/hans", "/fr/utilisateur/marie", "/pl/uzytkownik/janek", "/nl/gebruiker/piet", "/reset/abcdefgh", "/reset-password/segretissimo", "/verify/quietword", "/invite/amico", "/profile/settings"]
+    let text = std.text.join(titles_of(WEB2, paths), " ")
+    for secret in ["mariorossi", "anna", "hans", "marie", "janek", "piet", "abcdefgh", "segretissimo", "quietword", "amico"] {
+        assert !text.contains(secret)
+    }
+    assert text.contains("/it/utenti/{x}") && text.contains("/profile/settings")
+}
+
+test "an opaque word is not written, a long plain one is" {
+    assert titles_of(WEB2, ["/d/qzkvtrwplmnb", "/d/deadbeefcafe", "/de/abfahrtszeiten", "/it/informazioni"]) == ["/d/{x}", "/de/abfahrtszeiten", "/it/informazioni"]
+}
+
+test "numbers and names in the same place are one page" {
+    assert titles_of(WEB2, ["/it/treno/9512", "/it/treno/S02845-cona"]) == ["/it/treno/{x}"]
+}
+
+test "the config adds words that names follow" {
+    let config = WEB2.replace(r#"{"hosts""#, r#"{"name_words": ["borghi"], "hosts""#)
+    assert titles_of(config, ["/it/borghi/civita"]) == ["/it/borghi/{x}"]
+}
+
+test "a redis key without a separator is not written" {
+    let body = r#"[[1,1798700000,2000000,["GET","MarioRossi"],"x",""]]"#
+    let (report, next) = assemble(config_of(r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [{"kind": "redis", "site": "s", "container": "r"}]}]}"#), [Answer.Text { text: marked(0, body, 0) }], Memory {}, 1798700100, 1)
+    assert report.voci[0].titolo == "GET {x}"
+    assert !std.json.encode(next).contains("Mario")
+}

@@ -64,7 +64,39 @@ pub fn epoch_now() -> i64 needs { std.sys.Clock } {
     std.time.wall_ns() / 1_000_000_000
 }
 
+/// The report first: if it cannot be written, the next run reads the same window again.
+pub fn save(config: Config, report: Report, memory: Memory) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write_atomic(config.output, std.json.encode(report), 0o644)?
+    write_atomic(config.state, std.json.encode(memory), 0o600)?
+}
+
+/// A run that left its lock behind, killed or cut off by a reboot, is forgotten after this long.
+const LOCK_STALE_NS: u64 = 120_000_000_000
+
+/// The lock of the runs that share a state file; `.None` while another one holds it.
+pub fn take_lock(dir: str) -> Option<std.perf.EpochLock> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let owner = "${std.sys.Process.pid()}"
+    try {
+        .Some(std.perf.EpochLock.try_acquire(dir, owner, std.perf.EpochLockConfig { stale_after_ns: LOCK_STALE_NS })?)
+    } catch {
+        std.perf.LockBusy { .. } => .None,
+        _ => ?,
+    }
+}
+
+/// One run, unless another is going: then nothing is read and nothing written.
 pub fn run(config: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let taken = try { take_lock("${config.state}.lock")? } catch { e => fail Problem { text: "lock: ${e}" } }
+    let .Some(held) = taken else {
+        std.sys.Stdio.eprintln("tardigrade: another run is still going, nothing to do")
+        return
+    }
+    let done = try run_locked(config)
+    std.perf.EpochLock.release_quiet(move held)
+    done?
+}
+
+priv fn run_locked(config: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     let started = std.sys.Clock.now()
     let now = epoch_now()
     let memory = load_memory(config.state)
@@ -72,15 +104,12 @@ pub fn run(config: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, s
     for host in config.hosts {
         commands.push(host_command(host, host_script(host, memory.sources, now, config.thresholds)))
     }
-    let results = try { std.sys.run_capture_batch(commands, commands.len())? } catch { e => fail Problem { text: "commands: ${e}" } }
+    let results = try { std.sys.run_capture_batch(commands, std.num.max(commands.len(), 1))? } catch { e => fail Problem { text: "commands: ${e}" } }
     let answers: Vec<Answer> = []
     for got in results { answers.push(answer_of(got)) }
     let elapsed = (std.sys.Clock.now() - started) / 1_000_000
     let (report, next) = assemble(config, answers, move memory, now, elapsed)
-    try {
-        write_atomic(config.state, std.json.encode(next), 0o600)?
-        write_atomic(config.output, std.json.encode(report), 0o644)?
-    } catch { e => fail Problem { text: "writing: ${e}" } }
+    try { save(config, report, next)? } catch { e => fail Problem { text: "writing: ${e}" } }
     std.sys.Stdio.eprintln(summary(report))
 }
 

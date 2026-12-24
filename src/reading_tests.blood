@@ -30,7 +30,7 @@ test "bots, abandoned requests, sockets and lines from before the window are not
 
 test "a first read that starts inside the window says it is partial" {
     let now: i64 = 1798156800
-    for (at, note) in [("2026-12-24T23:55:00+00:00", "troppe righe: finestra letta in parte"), ("2026-12-24T23:40:00+00:00", "")] {
+    for (at, note) in [("2026-12-24T23:55:00+00:00", "finestra letta in parte"), ("2026-12-24T23:40:00+00:00", "")] {
         let body = "P\n${lines(5, at, 200, 0, "/a")}"
         let (report, _) = assemble(config_of(LOG), [Answer.Text { text: marked(0, body, 0) }], Memory {}, now, 1)
         assert (report.fonti[0].nota ?? "") == note

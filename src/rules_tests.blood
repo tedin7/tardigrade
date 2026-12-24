@@ -1,0 +1,63 @@
+//! The finer rules: how many calls before "times usual", and what a slow log is worth.
+namespace tardigrade
+
+priv const ONE: str = r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [{"kind": "KIND", "site": "s", "name": "n", "container": "c", "path": "/a.log"}]}]}"#
+
+priv fn web_run(requests: u64, ms: u64, memory: Memory, now: i64) -> (Report, Memory) {
+    let body = ""
+    for _ in 0..requests { body.push("L\t\t200\t${ms}\t0\t/it/mappa\n") }
+    assemble(config_of(ONE.replace("KIND", "pagine")), [Answer.Text { text: marked(0, body, 0) }], memory.clone(), now, 1)
+}
+
+test "a page asked a few times is not called slower than usual" {
+    let memory = Memory {}
+    for hour in 0i64..24 {
+        let (_, next) = web_run(20, 500, memory, 1798700400 + hour * 3600)
+        memory = move next
+    }
+    let (few, _) = web_run(19, 2100, memory, 1798700400 + 24 * 3600)
+    assert few.voci[0].stato == "ok"
+    let (enough, _) = web_run(20, 2100, memory, 1798700400 + 24 * 3600)
+    assert enough.voci[0].stato == "critico"
+}
+
+priv fn mongo_state(count: u64, ms: u64) -> str {
+    let body = ""
+    for _ in 0..count { body.push("{\"attr\":{\"ns\":\"a.b\",\"command\":{\"find\":\"b\"},\"durationMillis\":${ms}}}\n") }
+    let (report, _) = assemble(config_of(ONE.replace("KIND", "mongo")), [Answer.Text { text: marked(0, body, 0) }], Memory {}, 1798700100, 1)
+    report.voci[0].stato.clone()
+}
+
+priv fn redis_state(count: u64, micros: u64) -> str {
+    let entries = ["[${i},1798700000,${micros},[\"GET\",\"a\"],\"x\",\"\"]" for i in 0..count]
+    let body = "[${std.text.join(entries, ",")}]"
+    let (report, _) = assemble(config_of(ONE.replace("KIND", "redis")), [Answer.Text { text: marked(0, body, 0) }], Memory {}, 1798700100, 1)
+    report.voci[0].stato.clone()
+}
+
+test "a redis command under a second is noise until it is slow fifty times" {
+    assert redis_state(17, 109000) == "ok"
+    assert redis_state(49, 109000) == "ok"
+    assert redis_state(50, 109000) == "attenzione"
+    assert redis_state(5, 1000000) == "attenzione"
+    assert mongo_state(5, 200) == "attenzione"
+}
+
+test "a run that finds another one going does nothing" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/tardigrade-lock"
+        std.sys.Fs.make_dir_all(dir)?
+        for name in ["out.json", "state.json"] {
+            let _ = try std.sys.Fs.remove("${dir}/${name}")
+        }
+        let config = Config { hosts: [], output: "${dir}/out.json", state: "${dir}/state.json" }
+        let .Some(held) = take_lock("${config.state}.lock")? else { return }
+        let second = try run(config)
+        let written: Option<str> = try std.sys.Fs.read_text(config.output)
+        std.perf.EpochLock.release_quiet(move held)
+        assert second is .Ok(_) && written is .None
+        run(config)?
+        let after: Option<str> = try std.sys.Fs.read_text(config.output)
+        assert after is .Some(_)
+    }
+}

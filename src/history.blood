@@ -1,22 +1,18 @@
 //! What the sensor remembers of each cause: hourly values, its state and since when.
 namespace tardigrade
 
-@derive(std.Json, Copy)
-pub struct Hour {
-    /// Hours since 1970.
-    h: i64
-    /// Sum of value times weight, and the sum of the weights.
-    s: f64
-    n: u64
-}
-
 @derive(std.Json)
 pub struct Item {
     id: str
     seen: i64 = 0
     state: str = "ok"
     since: i64 = 0
-    hours: Vec<Hour> = []
+    /// The hour being measured, in hours since 1970, with its sum of value times weight and the weights.
+    hour: i64 = 0
+    sum: f64 = 0.0
+    weight: u64 = 0
+    /// The means of the hours before `hour`, whole milliseconds, the newest last; -1 where nothing was measured.
+    past: Vec<i64> = []
 }
 
 /// The state file.
@@ -37,11 +33,22 @@ const SERIES_HOURS: i64 = 24
 /// An item not seen for this long is forgotten.
 pub const FORGET_AFTER: i64 = 8 * 86400
 
+/// The mean measured in `hour`.
+priv fn mean_of(item: Item, hour: i64) -> Option<f64> {
+    if hour == item.hour {
+        return if item.weight > 0 { .Some(item.sum / item.weight.to_f64()) } else { .None }
+    }
+    let at = item.past.len().to_i64() - (item.hour - hour)
+    if at < 0 || hour > item.hour { return .None }
+    let value = item.past[at.to_u64()]
+    if value < 0 { .None } else { .Some(value.to_f64()) }
+}
+
 /// The median of the hourly values of the seven days before `hour`.
 pub fn usual(item: Item, hour: i64) -> Option<f64> {
     let values: Vec<f64> = []
-    for one in item.hours {
-        if one.h < hour && one.h >= hour - USUAL_HOURS && one.n > 0 { values.push(one.s / one.n.to_f64()) }
+    for h in hour - USUAL_HOURS..hour {
+        if mean_of(item, h) is .Some(v) { values.push(v) }
     }
     if values.len() < USUAL_MIN { return .None }
     values.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
@@ -49,27 +56,33 @@ pub fn usual(item: Item, hour: i64) -> Option<f64> {
     if values.len() % 2 == 1 { .Some(values[mid]) } else { .Some((values[mid - 1] + values[mid]) / 2.0) }
 }
 
-pub fn record(mut item: Item, hour: i64, value: f64, weight: u64) {
-    item.hours.retain { one => one.h > hour - USUAL_HOURS - SERIES_HOURS }
-    let count = item.hours.len()
-    if count > 0 && item.hours[count - 1].h == hour {
-        item.hours[count - 1].s += value * weight.to_f64()
-        item.hours[count - 1].n += weight
+/// Closes the hours before `hour`, keeping the last seven days of them.
+priv fn turn_to(mut item: Item, hour: i64) {
+    if hour <= item.hour { return }
+    if item.weight == 0 && item.past.len() == 0 || hour - item.hour > USUAL_HOURS {
+        item.past = []
     } else {
-        item.hours.push(Hour { h: hour, s: value * weight.to_f64(), n: weight })
+        item.past.push(if mean_of(item, item.hour) is .Some(v) { std.f64.round(v).to_i64() } else { -1 })
+        for _ in item.hour + 1..hour { item.past.push(-1) }
+        let most = USUAL_HOURS.to_u64()
+        if item.past.len() > most { item.past = [item.past[i] for i in item.past.len() - most..item.past.len()] }
     }
+    item.hour = hour
+    item.sum = 0.0
+    item.weight = 0
+}
+
+pub fn record(mut item: Item, hour: i64, value: f64, weight: u64) {
+    turn_to(mut item, hour)
+    item.sum += value * weight.to_f64()
+    item.weight += weight
 }
 
 /// The last 24 hourly values, the newest last; `.None` where nothing was measured.
 pub fn series(item: Item, hour: i64) -> Vec<Option<f64>> {
     let out: Vec<Option<f64>> = []
-    for back in 0..SERIES_HOURS {
-        let wanted = hour - SERIES_HOURS + 1 + back
-        let value: Option<f64> = .None
-        for one in item.hours {
-            if one.h == wanted && one.n > 0 { value = .Some(round1(one.s / one.n.to_f64())) }
-        }
-        out.push(value)
+    for h in hour - SERIES_HOURS + 1..hour + 1 {
+        out.push(if mean_of(item, h) is .Some(v) { .Some(round1(v)) } else { .None })
     }
     out
 }

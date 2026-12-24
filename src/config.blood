@@ -34,6 +34,8 @@ pub struct Config {
     output: str = "lentezze.json"
     state: str = "lentezze-stato.json"
     thresholds: Thresholds = Thresholds {}
+    /// Words of your sites after which a path names someone or some place.
+    name_words: Vec<str> = []
 }
 
 pub struct BadConfig { text: str }

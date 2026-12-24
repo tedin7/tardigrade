@@ -1,0 +1,115 @@
+//! A read that fails is not a read, and nothing moves past what was not seen.
+namespace tardigrade
+
+priv const PG_ONE: str = r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [{"kind": "postgres", "site": "s", "container": "pg"}]}]}"#
+
+priv const NOW2: i64 = 1798700400
+
+/// A `docker` that runs what it is asked on this machine, and a `psql` that stops at an error only when told to.
+priv const FAKE_DOCKER: str = r#"#!/bin/sh
+case "$1" in
+inspect) echo true ;;
+logs) echo '{"msg":"Slow query","attr":{"ns":"a.b","command":{"find":"b"},"durationMillis":900}}'; exit 1 ;;
+exec)
+  shift; [ "$1" = -i ] && shift; shift
+  case "$*" in *"tail -c"*) echo 'x rt=1.0 "GET /half HTTP/1.1" 200'; exit 124 ;; esac
+  exec "$@" ;;
+esac
+"#
+
+priv const FAKE_PSQL: str = r#"#!/bin/sh
+cat > /dev/null
+printf 'X\t1\nR\t5\n'
+echo 'ERROR:  canceling statement due to statement timeout' >&2
+case "$*" in *ON_ERROR_STOP=1*) exit 3 ;; esac
+exit 0
+"#
+
+/// The report of one source read by its real script, with the fakes first in PATH.
+priv fn faked(name: str, source: str, memory: Memory) -> (Report, Memory) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+        let dir = "/tmp/tardigrade-fake-${name}"
+        std.sys.Fs.make_dir_all(dir)?
+        write_atomic("${dir}/docker", FAKE_DOCKER, 0o755)?
+        write_atomic("${dir}/psql", FAKE_PSQL, 0o755)?
+        write_atomic("${dir}/a.log", "x rt=1.0 \"GET /a HTTP/1.1\" 200\n", 0o644)?
+        let config = config_of(r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [SOURCE]}]}"#.replace("SOURCE", source.replace("DIR", dir)))
+        let cmd = host_command(config.hosts[0], host_script(config.hosts[0], memory.sources, NOW2, config.thresholds))
+        cmd.env = .Some(["PATH=${dir}:/usr/local/bin:/usr/bin:/bin"])
+        let got = std.sys.run_capture_batch([cmd], 1)?
+        assemble(config, [answer_of(got[0].clone())], memory.clone(), NOW2, 1)
+}
+
+priv fn untouched(report: Report, next: Memory) -> bool {
+    !report.fonti[0].ok && report.fonti[0].letto_il is .None && report.voci.len() == 0 && next.sources[0].at == 100
+}
+
+test "a mongo log that could not be read is not read" {
+    provide { std.sys.Host } {
+        let before = Memory { sources: [SourceMemory { id: "h/mo", at: 100 }] }
+        let (report, next) = faked("mongo", r#"{"kind": "mongo", "site": "s", "container": "mo"}"#, before)?
+        assert untouched(report, next)
+    }
+}
+
+test "a psql that stops on an error leaves the counters where they were" {
+    provide { std.sys.Host } {
+        let before = Memory { sources: [SourceMemory { id: "h/pg", at: 100, counters: "1 1 1.0\n" }] }
+        let (report, next) = faked("psql", r#"{"kind": "postgres", "site": "s", "container": "pg"}"#, before)?
+        assert untouched(report, next)
+        assert next.sources[0].counters == "1 1 1.0\n"
+    }
+}
+
+test "a log whose tail was cut off keeps its place" {
+    provide { std.sys.Host } {
+        let before = Memory { sources: [SourceMemory { id: "h/web", at: 100, inode: "1", offset: 0 }] }
+        let (report, next) = faked("cut", r#"{"kind": "pagine", "site": "s", "name": "web", "container": "w", "path": "DIR/a.log"}"#, before)?
+        assert untouched(report, next)
+        assert next.sources[0].offset == 0 && next.sources[0].inode == "1"
+    }
+}
+
+test "a report that cannot be written does not move the state" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/s")?
+        let config = Config { hosts: [], output: "/nowhere/out.json", state: "/s/state.json" }
+        let written = try save(config, Report { generato: "", durata_ms: 0, fonti: [], voci: [] }, Memory {})
+        assert written is .Err(_)
+        assert load_memory("/s/state.json").items.len() == 0
+        assert std.sys.Fs.list("/s")?.len() == 0
+    }
+}
+
+priv fn pg_run(rows: [str], memory: Memory, now: i64) -> (Report, Memory) {
+    let body = "X\t1\nR\t5\nK\t\t\t\t\n"
+    for row in rows { body.push("Q\t${row.replace(" | ", "\t")}\n") }
+    assemble(config_of(PG_ONE), [Answer.Text { text: marked(0, body, 0) }], memory.clone(), now, 1)
+}
+
+test "a database with nothing counted at the first run is measured at the second" {
+    let none: Vec<str> = []
+    let (_, memory) = pg_run(none, Memory {}, NOW2)
+    let (report, _) = pg_run(["7 | 6 | 12000 | SELECT a"], memory, NOW2 + 600)
+    assert report.voci.len() == 1
+}
+
+test "queries past the kept counters are not charged with their whole life" {
+    // As psql sends them: only the heaviest have a text.
+    let rows: Vec<str> = []
+    for i in 0..2500 { rows.push("${i} | 10 | ${1000000 - i}${if i < 200 { " | SELECT c" } else { "" }}") }
+    let (_, memory) = pg_run(rows, Memory {}, NOW2)
+    rows[3] = "3 | 20 | 1999997 | SELECT known"
+    rows[2400] = "2400 | 20 | 1997600 | SELECT late"
+    let (report, _) = pg_run(rows, memory, NOW2 + 600)
+    assert [v.titolo.clone() for v in report.voci] == ["SELECT known"]
+}
+
+test "the state stays small however the slow queries rotate" {
+    let memory = Memory {}
+    for run in 0i64..50 {
+        let rows = ["${run * 1000 + i.to_i64()} | 6 | 12000 | SELECT c${run}_${i}" for i in 0..400]
+        let (_, next) = pg_run(rows, memory, NOW2 + run * 3600)
+        memory = move next
+    }
+    assert std.json.encode(memory).len() < 2_000_000
+}

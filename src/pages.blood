@@ -10,7 +10,7 @@ struct Request { segments: Vec<str>, ms: u64 }
 
 struct Times { route: str, ms: Vec<u64> }
 
-pub fn read_pages(body: str, status: i64, memory: SourceMemory, now: i64, spec: SourceSpec) -> Reading {
+pub fn read_pages(body: str, status: i64, memory: SourceMemory, now: i64, spec: SourceSpec, more: [str]) -> Reading {
     if status != 0 { return failed(memory, status_text(status, "log")) }
     let next = memory.clone()
     next.at = now
@@ -32,7 +32,7 @@ pub fn read_pages(body: str, status: i64, memory: SourceMemory, now: i64, spec: 
         } else if f[0] == "L" && f.len() == 6 {
             if log_instant(f[1]) is .Some(at) && at < oldest { oldest = at }
             if counts(f, since, spec) {
-                requests.push(Request { segments: segments_of(f[5]), ms: parse_count(f[3]) })
+                requests.push(Request { segments: segments_of(f[5], more), ms: parse_count(f[3]) })
             }
         }
     }
@@ -41,7 +41,7 @@ pub fn read_pages(body: str, status: i64, memory: SourceMemory, now: i64, spec: 
     collapse_names(mut routes, mut next.collapsed)
     for i in 0..requests.len() { requests[i].segments = routes[i].clone() }
     Reading {
-        note: if cut { .Some("troppe righe: finestra letta in parte") } else { .None },
+        note: if cut { .Some("finestra letta in parte") } else { .None },
         window_s: .Some(window_of(memory, now).to_u64()),
         measures: route_measures(requests, spec.ignore),
         memory: next,
@@ -66,8 +66,8 @@ priv fn is_stream(path: str) -> bool {
 }
 
 /// A log that records a category instead of a path writes it as `@category`.
-priv fn segments_of(path: str) -> Vec<str> {
-    if path.starts_with("@") { ["categoria ${name_pattern(path[1..path.len()])}"] } else { route_segments(path) }
+priv fn segments_of(path: str, more: [str]) -> Vec<str> {
+    if path.starts_with("@") { ["categoria ${name_pattern(path[1..path.len()])}"] } else { route_segments(path, more) }
 }
 
 priv fn route_measures(requests: [Request], ignore: [str]) -> Vec<Measure> {

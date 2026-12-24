@@ -6,7 +6,7 @@ const NO_SUCH_TABLE: i64 = 60
 
 pub fn read_clickhouse(body: str, status: i64, memory: SourceMemory, now: i64, spec: SourceSpec) -> Reading {
     if status == NO_SUCH_TABLE {
-        return Reading { note: .Some("senza query_log"), memory: memory.clone() }
+        return Reading { note: .Some("senza query_log"), unread: true, memory: memory.clone() }
     }
     if status != 0 { return failed(memory, status_text(status, "clickhouse")) }
     let sums = Sums.new()

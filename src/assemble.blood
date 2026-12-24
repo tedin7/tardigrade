@@ -7,8 +7,11 @@ pub enum Answer {
     Lost { why: str }
 }
 
-/// Causes of one source whose history is kept, the heaviest first.
-const HISTORY_PER_SOURCE: u64 = 100
+/// Causes of one source whose history is kept, the heaviest first: slow ones and the others.
+const KEPT_SLOW: u64 = 60
+const KEPT_OK: u64 = 40
+/// Causes remembered in all, about 1 KB each: the state file stays under 2 MB.
+const ITEMS_MAX: u64 = 900
 
 struct Book {
     at: Map<str, u64>
@@ -21,7 +24,7 @@ priv fn book_of(move items: Vec<Item>) -> Book {
     Book { at, items }
 }
 
-priv fn read_source(spec: SourceSpec, answer: Answer, index: u64, memory: SourceMemory, now: i64, t: Thresholds) -> Reading {
+priv fn read_source(spec: SourceSpec, answer: Answer, index: u64, memory: SourceMemory, now: i64, config: Config) -> Reading {
     if spec.no_times { return Reading { note: .Some("log senza tempi"), unread: true, memory: memory.clone() } }
     let text = match answer {
         .Text { text } => text.clone(),
@@ -32,7 +35,7 @@ priv fn read_source(spec: SourceSpec, answer: Answer, index: u64, memory: Source
     let status = status_of(all, index) ?? -1
     if spec.kind == "postgres" {
         if status != 0 { return failed(memory, status_text(status, "psql")) }
-        return read_postgres(body, memory, now, spec, t)
+        return read_postgres(body, memory, now, spec, config.thresholds)
     }
     if spec.kind == "clickhouse" { return read_clickhouse(body, status, memory, now, spec) }
     if spec.kind == "mongo" {
@@ -40,7 +43,7 @@ priv fn read_source(spec: SourceSpec, answer: Answer, index: u64, memory: Source
         return read_mongo(body, memory, now, spec)
     }
     if spec.kind == "redis" { return read_redis(body, status, memory, now, spec) }
-    read_pages(body, status, memory, now, spec)
+    read_pages(body, status, memory, now, spec, config.name_words)
 }
 
 /// The report and the state the next run starts from. `answers` follows `config.hosts`.
@@ -55,7 +58,7 @@ pub fn assemble(config: Config, answers: [Answer], move memory: Memory, now: i64
         for i in 0..host.sources.len() {
             let spec = host.sources[i]
             let id = source_id(host, spec)
-            let reading = read_source(spec, answers[h], i, memory_of(old, id), now, config.thresholds)
+            let reading = read_source(spec, answers[h], i, memory_of(old, id), now, config)
             let fonte = fonte_of(id, host, spec, reading, now)
             let mine = judge_source(fonte, reading.measures, mut book, now, config.thresholds)
             for v in move worth_showing(move mine) { voci.push(v) }
@@ -64,7 +67,7 @@ pub fn assemble(config: Config, answers: [Answer], move memory: Memory, now: i64
         }
     }
     let Book { items: all, .. } = move book
-    let kept = [item.clone() for item in all if now - item.seen <= FORGET_AFTER]
+    let kept = remembered(all, now)
     let report = Report { generato: stamp(now), durata_ms: elapsed_ms, fonti, voci: capped(move voci) }
     (report, Memory { sources, items: kept })
 }
@@ -87,15 +90,38 @@ priv fn fonte_of(id: str, host: HostSpec, spec: SourceSpec, reading: Reading, no
 priv fn judge_source(fonte: Fonte, measures: [Measure], mut book: Book, now: i64, t: Thresholds) -> Vec<Voce> {
     let order = by_time(measures)
     let out: Vec<Voce> = []
+    let slow: u64 = 0
+    let fine: u64 = 0
     for rank in 0..order.len() {
         let m = measures[order[rank]]
         let id = fingerprint(fonte.id, genre_name(m.genre), m.identity)
         let item = if book.at.get_cloned(id.clone()) is .Some(i) { book.items[i].clone() } else { Item { id: id.clone() } }
         let voce = judge_one(fonte, m, mut item, now, t)
-        if rank < HISTORY_PER_SOURCE || voce.stato != "ok" { keep(mut book, move item) }
+        if voce.stato == "ok" {
+            if fine < KEPT_OK { keep(mut book, move item) }
+            fine += 1
+        } else {
+            if slow < KEPT_SLOW { keep(mut book, move item) }
+            slow += 1
+        }
         out.push(voce)
     }
     out
+}
+
+/// The causes worth remembering: not forgotten, and when there are too many the slow and latest ones.
+priv fn remembered(all: [Item], now: i64) -> Vec<Item> {
+    let kept = [item.clone() for item in all if now - item.seen <= FORGET_AFTER]
+    if kept.len() <= ITEMS_MAX { return kept }
+    kept.sort_by { a, b =>
+        let x = a.state != "ok"
+        let y = b.state != "ok"
+        if x != y {
+            if x { .Less } else { .Greater }
+        } else if a.seen > b.seen { .Less } else if a.seen < b.seen { .Greater } else { .Equal }
+    }
+    kept.truncate(ITEMS_MAX)
+    kept
 }
 
 priv fn keep(mut book: Book, move item: Item) {

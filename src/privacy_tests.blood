@@ -19,7 +19,7 @@ test "no value, name or address from a source is written" {
         log.push("L\t\t200\t10\t0\t/player/luigi/match/${i}4455\n")
     }
     let answers = [Answer.Text { text: "${marked(0, pg, 0)}${marked(1, mongo, 0)}${marked(2, redis, 0)}${marked(3, log, 0)}" }]
-    let before = Memory { sources: [SourceMemory { id: "h/pg", at: 1798699900, counters: "7 0 0\n" }] }
+    let before = Memory { sources: [SourceMemory { id: "h/pg", at: 1798699900, counters: "7 0 0\n", counted: true }] }
     let (report, next) = assemble(config, answers, move before, 1798700400, 1)
     let text = std.json.encode(report)
     for secret in ["mario", "Mario", "4321", "192.0.2.3", "203.0.113.7", "SEGRETO", "998877", "luigi", "4455", "note"] {
@@ -30,23 +30,23 @@ test "no value, name or address from a source is written" {
     assert text.contains("game.players find {name, tag} [COLLSCAN]")
     assert text.contains("HGETALL session:*")
     assert text.contains("/it/player/{x}")
-    assert text.contains("/player/{x}/match/{n}")
+    assert text.contains("/player/{x}/match/{x}")
 }
 
 test "many different words in one place are names, and stay names at the next run" {
     let collapsed: Vec<str> = []
-    let routes = [route_segments("/it/borghi/${word}-alto") for word in ["a", "b", "c", "d", "e", "f", "g", "h", "i"]]
-    routes.push(route_segments("/it/borghi"))
+    let routes = [route_segments("/it/borghi/${word}-alto", []) for word in ["a", "b", "c", "d", "e", "f", "g", "h", "i"]]
+    routes.push(route_segments("/it/borghi", []))
     collapse_names(mut routes, mut collapsed)
     assert route_text(routes[0]) == "/it/borghi/{x}"
     assert route_text(routes[9]) == "/it/borghi"
-    let later: Vec<Vec<str>> = [route_segments("/it/borghi/borgo-alto")]
+    let later: Vec<Vec<str>> = [route_segments("/it/borghi/borgo-alto", [])]
     collapse_names(mut later, mut collapsed)
     assert route_text(later[0]) == "/it/borghi/{x}"
 }
 
 test "sections of the site keep their words" {
-    assert route_text(route_segments("/api/v1/players/search?q=anna")) == "/api/v1/players/search"
-    assert route_text(route_segments("/it/treno/S02845-cona-veneta")) == "/it/treno/{x}"
-    assert route_text(route_segments("/")) == "/"
+    assert route_text(route_segments("/api/v1/players/search?q=anna", [])) == "/api/v1/players/search"
+    assert route_text(route_segments("/it/treno/S02845-cona-veneta", [])) == "/it/treno/{x}"
+    assert route_text(route_segments("/", [])) == "/"
 }

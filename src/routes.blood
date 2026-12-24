@@ -5,8 +5,9 @@ const MAX_SEGMENTS: u64 = 6
 /// More different words than this in one place are names, not sections.
 const FAN_OUT: u64 = 8
 
-/// The segments of `path`, each either a word of the site or `{n}` / `{x}`.
-pub fn route_segments(path: str) -> Vec<str> {
+/// The segments of `path`, each either a word of the site or `{x}`.
+/// `more` adds words after which a name follows.
+pub fn route_segments(path: str, more: [str]) -> Vec<str> {
     let bare = path.split("?")[0].split("#")[0].clone()
     let out: Vec<str> = []
     for part in bare.split("/") {
@@ -16,7 +17,7 @@ pub fn route_segments(path: str) -> Vec<str> {
             break
         }
         let shape = segment_shape(part)
-        let named = shape == part && out.len() > 0 && names_follow(out[out.len() - 1]) && !verb(part)
+        let named = shape == part && out.len() > 0 && names_follow(out[out.len() - 1], more) && !verb(part) && !names_follow(part, more)
         out.push(if named { "{x}" } else { shape })
     }
     out
@@ -26,7 +27,7 @@ priv fn segment_shape(part: str) -> str {
     let b: [u8] = part
     let digits = true
     for c in b { if !is_digit(c) { digits = false } }
-    if digits { return "{n}" }
+    if digits { return "{x}" }
     if b.len == 2 && b[0] == 'v' && is_digit(b[1]) { return part.clone() }
     if b.len > 32 { return "{x}" }
     let dots: u64 = 0
@@ -36,21 +37,62 @@ priv fn segment_shape(part: str) -> str {
     if dots > 0 && !(part.ends_with(".json") || part.ends_with(".xml") || part.ends_with(".txt") || part.ends_with(".php") || part.ends_with(".html")) {
         return "{x}"
     }
+    if opaque(part.split(".")[0]) { return "{x}" }
     part.clone()
 }
 
-/// The words after which a segment is somebody's or some place's name.
-priv fn names_follow(word: str) -> bool {
+/// A long single word that reads as no word: a token written in lowercase letters.
+priv fn opaque(word: str) -> bool {
+    let b: [u8] = word
+    if b.len < 12 || word.contains("-") || word.contains("_") { return false }
+    let vowels: u64 = 0
+    let run: u64 = 0
+    let longest: u64 = 0
+    let hex = true
+    for c in b {
+        if !(c >= 'a' && c <= 'f') { hex = false }
+        if c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u' || c == 'y' {
+            vowels += 1
+            run = 0
+        } else {
+            run += 1
+            longest = std.num.max(longest, run)
+        }
+    }
+    hex || longest >= 6 || vowels * 4 < b.len
+}
+
+/// The words after which a segment is somebody's name, a secret or some place's name.
+/// A compound such as `reset-password` counts when one of its parts does.
+priv fn names_follow(word: str, more: [str]) -> bool {
     let words: Vec<str> = [
-        "player", "players", "clan", "clans", "user", "users", "u", "profile", "profiles", "account", "member", "members",
-        "team", "teams", "giocatore", "giocatori", "utente", "station", "stations", "stazione", "stazioni", "gare", "gares",
+        // people and places
+        "player", "players", "clan", "clans", "u", "member", "members", "team", "teams", "giocatore", "giocatori",
+        "joueur", "joueurs", "spieler", "gracz", "speler", "station", "stations", "stazione", "stazioni", "gare", "gares",
         "bahnhof", "estacion", "stacja", "comune", "comuni", "commune", "city", "citta",
+        // accounts
+        "user", "users", "profile", "profiles", "account", "accounts", "utente", "utenti", "profilo", "profili",
+        "benutzer", "nutzer", "profil", "konto", "utilisateur", "utilisateurs", "compte", "uzytkownik", "uzytkownicy",
+        "gebruiker", "gebruikers", "profiel", "profielen",
+        // links that carry a secret
+        "reset", "token", "verify", "invite", "share", "password", "confirm", "activate", "unsubscribe", "reimposta",
+        "verifica", "invito", "invita", "condividi", "zurucksetzen", "zuruecksetzen", "passwort", "verifizieren",
+        "bestaetigen", "einladung", "einladen", "teilen", "reinitialiser", "reinitialisation", "verifier", "invitation",
+        "inviter", "partager", "partage", "weryfikacja", "zaproszenie", "udostepnij", "herstellen", "wachtwoord",
+        "verifieren", "uitnodiging", "uitnodigen", "delen",
     ]
-    words.contains(word.clone())
+    if words.contains(word.clone()) || more.any({ one => one == word }) { return true }
+    for part in word.replace("_", "-").split("-") {
+        if words.contains(part.clone()) { return true }
+    }
+    false
 }
 
 priv fn verb(word: str) -> bool {
-    let words: Vec<str> = ["search", "list", "top", "new", "all", "me", "stats", "history", "live"]
+    let words: Vec<str> = [
+        "search", "list", "top", "new", "all", "me", "stats", "history", "live", "settings", "login", "logout",
+        "register", "edit", "delete", "request", "session",
+    ]
     words.contains(word.clone())
 }
 
@@ -71,9 +113,13 @@ priv fn prefix_of(segments: [str], depth: u64) -> str {
     out
 }
 
+/// Places remembered for one site: the state file must not grow with the paths asked for.
+const COLLAPSED_MAX: u64 = 200
+
 /// Replaces by `{x}` the words of every place that holds more than `FAN_OUT` of them.
 /// `collapsed` remembers those places from one run to the next, so a route keeps its name.
 pub fn collapse_names(mut routes: Vec<Vec<str>>, mut collapsed: Vec<str>) {
+    let crowded: Vec<str> = []
     for depth in 0..MAX_SEGMENTS {
         let places: Map<str, Vec<str>> = Map.new()
         for segments in routes {
@@ -82,12 +128,16 @@ pub fn collapse_names(mut routes: Vec<Vec<str>>, mut collapsed: Vec<str>) {
             let words = places.get_cloned(prefix.clone()) ?? []
             if words.len() > FAN_OUT || words.contains(segments[depth].clone()) { continue }
             words.push(segments[depth].clone())
-            if words.len() > FAN_OUT && !collapsed.contains(prefix.clone()) { collapsed.push(prefix.clone()) }
+            if words.len() > FAN_OUT {
+                crowded.push(prefix.clone())
+                if !collapsed.contains(prefix.clone()) && collapsed.len() < COLLAPSED_MAX { collapsed.push(prefix.clone()) }
+            }
             places.insert(prefix, words)
         }
         for segments in mut routes {
             if segments.len() <= depth || !may_be_name(segments, depth) { continue }
-            if collapsed.contains(prefix_of(segments, depth)) { segments[depth] = "{x}" }
+            let prefix = prefix_of(segments, depth)
+            if collapsed.contains(prefix.clone()) || crowded.contains(prefix) { segments[depth] = "{x}" }
         }
     }
 }
