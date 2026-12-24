@@ -10,9 +10,9 @@ priv const PRIVATE: str = r#"{"hosts": [{"name": "h", "ssh": "local", "sources":
 
 test "no value, name or address from a source is written" {
     let config = config_of(PRIVATE)
-    let pg = "X\t1\nK\t\t\t\t\nQ\t7\t10\t20000\tSELECT * FROM users WHERE email = 'mario@example.org' AND pin = 4321 AND id = $$1 -- 'note 10.1.2.3'\n"
+    let pg = "X\t1\nK\t\t\t\t\nQ\t7\t10\t20000\tSELECT * FROM users WHERE email = 'mario@example.org' AND pin = 4321 AND id = $$1 -- 'note 192.0.2.3'\n"
     let mongo = r#"{"t":{"$date":"2026-12-25T00:00:00Z"},"msg":"Slow query","attr":{"ns":"game.$cmd","command":{"find":"players","filter":{"tag":"SEGRETO","name":"Mario"}},"planSummary":"COLLSCAN","durationMillis":6000}}"#
-    let redis = r#"[[1,1798700000,2000,["HGETALL","session:MarioRossi:998877"],"10.9.8.7:5000",""]]"#
+    let redis = r#"[[1,1798700000,2000,["HGETALL","session:MarioRossi:998877"],"203.0.113.7:5000",""]]"#
     let log = ""
     for i in 0..6 {
         log.push("L\t\t200\t3000\t0\t/it/player/MarioRossi\n")
@@ -22,7 +22,7 @@ test "no value, name or address from a source is written" {
     let before = Memory { sources: [SourceMemory { id: "h/pg", at: 1798699900, counters: "7 0 0\n" }] }
     let (report, next) = assemble(config, answers, move before, 1798700400, 1)
     let text = std.json.encode(report)
-    for secret in ["mario", "Mario", "4321", "10.1.2.3", "10.9.8.7", "SEGRETO", "998877", "luigi", "4455", "note"] {
+    for secret in ["mario", "Mario", "4321", "192.0.2.3", "203.0.113.7", "SEGRETO", "998877", "luigi", "4455", "note"] {
         assert !text.contains(secret)
         assert !std.json.encode(next).contains(secret)
     }
