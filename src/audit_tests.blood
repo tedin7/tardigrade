@@ -113,3 +113,28 @@ test "the state stays small however the slow queries rotate" {
     }
     assert std.json.encode(memory).len() < 2_000_000
 }
+
+/// Five requests as a proxy writes them in JSON, and one from a bot.
+priv fn json_log() -> str {
+    let out = ""
+    for ms in ["0.100", "0.200", "0.300", "0.400", "2.500"] {
+        out.push(r#"{"ts":"","uri":"/it/treno/9512?q=1","status":200,"request_time":TIME,"ua":"Mozilla"}"#.replace("TIME", ms))
+        out.push("\n")
+    }
+    out.push(r#"{"ts":"","uri":"/it/treno/1","status":200,"request_time":9.000,"ua":"Googlebot"}"#)
+    out.push("\n")
+    out
+}
+
+test "a log read whole gives its times and moves the offset to its end" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/tardigrade-fake-whole"
+        std.sys.Fs.make_dir_all(dir)?
+        write_atomic("${dir}/j.log", json_log(), 0o644)?
+        let (report, next) = faked("whole", r#"{"kind": "pagine", "site": "s", "name": "web", "path": "DIR/j.log"}"#, Memory {})?
+        let v = report.voci[0]
+        assert v.titolo == "/it/treno/{x}" && v.chiamate == .Some(5) && v.p95_ms == .Some(2500.0) && v.media_ms == .Some(700.0)
+        let bytes: [u8] = json_log()
+        assert next.sources[0].offset == bytes.len
+    }
+}

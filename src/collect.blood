@@ -202,13 +202,14 @@ printf 'O\t%s\t%s\n' "$ino" "$size"
 "#
 
 /// One line per request: `L, time, status, milliseconds, bot, path`. The query string never leaves the host.
-const LOG_AWK: str = r#"function jv(k,   m) {
-  if (!match($0, "\"" k "\":\"[^\"]*\"")) return ""
-  m = substr($0, RSTART, RLENGTH); sub("^\"" k "\":\"", "", m); sub("\"$", "", m); return m
+const LOG_AWK: str = r#"function jv(k,   i, rest) {
+  i = index($0, "\"" k "\":\""); if (!i) return ""
+  rest = substr($0, i + length(k) + 4); return substr(rest, 1, index(rest, "\"") - 1)
 }
-function jn(k,   m) {
-  if (!match($0, "\"" k "\":\"?[0-9.]+")) return ""
-  m = substr($0, RSTART, RLENGTH); sub(".*:\"?", "", m); return m
+function jn(k,   i, rest) {
+  i = index($0, "\"" k "\":"); if (!i) return ""
+  rest = substr($0, i + length(k) + 3, 32); sub(/^"/, "", rest)
+  return match(rest, /^[0-9.]+/) ? substr(rest, 1, RLENGTH) : ""
 }
 function kv(k) {
   if (!match($0, " " k "=[0-9.]+")) return ""
