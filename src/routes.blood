@@ -4,6 +4,8 @@ namespace tardigrade
 const MAX_SEGMENTS: u64 = 6
 /// More different words than this in one place are names, not sections.
 const FAN_OUT: u64 = 8
+/// Right after the language or the API version sit the sections of a site, and a big one has many.
+const FAN_OUT_TOP: u64 = 40
 
 /// The segments of `path`, each either a word of the site or `{x}`.
 /// `more` adds words after which a name follows.
@@ -100,8 +102,28 @@ priv fn verb(word: str) -> bool {
 priv fn may_be_name(segments: [str], depth: u64) -> bool {
     let word = segments[depth]
     if word.len() <= 2 || word.starts_with("{") { return false }
-    let first: u64 = if segments[0].len() == 2 { 1 } else { 0 }
-    depth > first || word.contains("-") || word.contains("_")
+    depth > top_depth(segments) || word.contains("-") || word.contains("_")
+}
+
+/// How many segments only say the language or the version of the API.
+priv fn top_depth(segments: [str]) -> u64 {
+    let at: u64 = 0
+    while at < segments.len && (language(segments[at]) || segments[at] == "api" || version(segments[at])) { at += 1 }
+    at
+}
+
+priv fn language(word: str) -> bool {
+    let b: [u8] = word
+    b.len == 2 || b.len == 5 && b[2] == '-'
+}
+
+priv fn version(word: str) -> bool {
+    let b: [u8] = word
+    b.len == 2 && b[0] == 'v' && is_digit(b[1])
+}
+
+priv fn most_words(segments: [str], depth: u64) -> u64 {
+    if depth <= top_depth(segments) { FAN_OUT_TOP } else { FAN_OUT }
 }
 
 priv fn prefix_of(segments: [str], depth: u64) -> str {
@@ -126,9 +148,10 @@ pub fn collapse_names(mut routes: Vec<Vec<str>>, mut collapsed: Vec<str>) {
             if segments.len() <= depth || !may_be_name(segments, depth) { continue }
             let prefix = prefix_of(segments, depth)
             let words = places.get_cloned(prefix.clone()) ?? []
-            if words.len() > FAN_OUT || words.contains(segments[depth].clone()) { continue }
+            let most = most_words(segments, depth)
+            if words.len() > most || words.contains(segments[depth].clone()) { continue }
             words.push(segments[depth].clone())
-            if words.len() > FAN_OUT {
+            if words.len() > most {
                 crowded.push(prefix.clone())
                 if !collapsed.contains(prefix.clone()) && collapsed.len() < COLLAPSED_MAX { collapsed.push(prefix.clone()) }
             }

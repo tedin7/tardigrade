@@ -43,3 +43,13 @@ test "a redis key without a separator is not written" {
     assert report.voci[0].titolo == "GET {x}"
     assert !std.json.encode(next).contains("Mario")
 }
+
+test "a site with many sections keeps their names" {
+    let paths = ["/it/${word}-treno/9512" for word in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]]
+    for word in ["trains", "stations", "board", "status", "alerts", "routes", "stops", "delays", "news", "map"] {
+        paths.push("/api/v1/${word}")
+    }
+    let titles = titles_of(WEB2, paths)
+    assert titles.len() == 20
+    assert titles[0] == "/api/v1/alerts" && titles[10] == "/it/a-treno/{x}"
+}
