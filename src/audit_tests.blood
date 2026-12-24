@@ -26,11 +26,11 @@ exit 0
 "#
 
 /// The report of one source read by its real script, with the fakes first in PATH.
-priv fn faked(name: str, source: str, memory: Memory) -> (Report, Memory) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn faked(name: str, source: str, memory: Memory, psql: str = FAKE_PSQL) -> (Report, Memory) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
         let dir = "/tmp/tardigrade-fake-${name}"
         std.sys.Fs.make_dir_all(dir)?
         write_atomic("${dir}/docker", FAKE_DOCKER, 0o755)?
-        write_atomic("${dir}/psql", FAKE_PSQL, 0o755)?
+        write_atomic("${dir}/psql", psql, 0o755)?
         write_atomic("${dir}/a.log", "x rt=1.0 \"GET /a HTTP/1.1\" 200\n", 0o644)?
         let config = config_of(r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [SOURCE]}]}"#.replace("SOURCE", source.replace("DIR", dir)))
         let cmd = host_command(config.hosts[0], host_script(config.hosts[0], memory.sources, NOW2, config.thresholds))
@@ -136,5 +136,26 @@ test "a log read whole gives its times and moves the offset to its end" {
         assert v.titolo == "/it/treno/{x}" && v.chiamate == .Some(5) && v.p95_ms == .Some(2500.0) && v.media_ms == .Some(700.0)
         let bytes: [u8] = json_log()
         assert next.sources[0].offset == bytes.len
+    }
+}
+
+/// Two databases, of which the second does not let its statistics be read.
+priv const ONE_DB_FAILS: str = r#"#!/bin/sh
+q=$(cat)
+case "$q" in
+*"from pg_database where"*) echo good; echo bad ;;
+*pg_stat_user_tables*)
+  case "$*" in *"-d bad"*) exit 3 ;; esac
+  printf 'S\tgood\tpublic.t\t90000\t90000\t0\n' ;;
+*) printf 'X\t0\nC\t1\t100\n' ;;
+esac
+"#
+
+test "a database whose statistics fail is said, the others are read" {
+    provide { std.sys.Host } {
+        let (report, _) = faked("onedb", r#"{"kind": "postgres", "site": "s", "container": "pg"}"#, Memory {}, ONE_DB_FAILS)?
+        assert report.fonti[0].ok
+        assert (report.fonti[0].nota ?? "").contains("statistiche non lette in 1 database")
+        assert report.voci.any({ v => v.titolo == "Statistiche vecchie: public.t" })
     }
 }
