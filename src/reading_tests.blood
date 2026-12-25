@@ -64,10 +64,10 @@ priv fn statistics_of(rows: [str]) -> Vec<str> {
 }
 
 test "a restart that zeroes the counters does not make big analyzed tables look stale" {
-    // fcclub the day after a restart: every live row is also a change, the planner still knows millions.
+    // The day after a restart: every live row is also a change, the planner still knows millions.
     assert statistics_of([
-        "public.match_clubs\t135146\t135146\t0\t5559002",
-        "public.member_snapshots\t144630\t144630\t0\t5184720",
+        "public.matches\t135146\t135146\t0\t5559002",
+        "public.snapshots\t144630\t144630\t0\t5184720",
     ]).len() == 0
 }
 
