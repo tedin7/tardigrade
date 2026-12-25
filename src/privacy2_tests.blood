@@ -53,3 +53,41 @@ test "a site with many sections keeps their names" {
     assert titles.len() == 20
     assert titles[0] == "/api/v1/alerts" && titles[10] == "/it/a-treno/{x}"
 }
+
+test "more than forty words right after the language or the API version are names" {
+    let paths: Vec<str> = []
+    for a in ["ba", "co", "di", "fu", "ge", "lo", "ma"] {
+        for b in ["na", "re", "si", "to", "va", "zu"] {
+            paths.push("/it/${a}${b}")
+            paths.push("/api/v1/${a}${b}")
+        }
+    }
+    assert titles_of(WEB2, paths) == ["/api/v1/{x}", "/it/{x}"]
+}
+
+/// One run over `paths` with what the run before remembered.
+priv fn run_of(paths: [str], memory: Memory) -> (Vec<str>, Memory) {
+    let body = ""
+    for path in paths {
+        for _ in 0..20 { body.push("L\t\t200\t3000\t0\t${path}\n") }
+    }
+    let (report, next) = assemble(config_of(WEB2), [Answer.Text { text: marked(0, body, 0) }], memory.clone(), 1798700400, 1)
+    ([v.titolo.clone() for v in report.voci], move next)
+}
+
+test "a place found crowded stays hidden when the memory of places is full" {
+    let places: Vec<str> = ["/it/ordini"]
+    for i in 0..199 { places.push("/old${i}") }
+    let full = Memory { sources: [SourceMemory { id: "h/web", collapsed: places }] }
+    // The oldest place is still asked for, and two new ones turn up.
+    let paths: Vec<str> = ["/it/ordini/anna"]
+    for name in ["anna", "bruno", "carla", "dario", "elena", "franco", "gina", "luca", "maria"] {
+        paths.push("/it/carrelli/${name}")
+        paths.push("/it/liste/${name}")
+    }
+    let (_, memory) = run_of(paths, full)
+    for place in ["carrelli", "liste", "ordini"] {
+        let (titles, _) = run_of(["/it/${place}/mario"], memory)
+        assert titles == ["/it/${place}/{x}"]
+    }
+}

@@ -102,7 +102,7 @@ priv fn verb(word: str) -> bool {
 priv fn may_be_name(segments: [str], depth: u64) -> bool {
     let word = segments[depth]
     if word.len() <= 2 || word.starts_with("{") { return false }
-    depth > top_depth(segments) || word.contains("-") || word.contains("_")
+    depth >= top_depth(segments) || word.contains("-") || word.contains("_")
 }
 
 /// How many segments only say the language or the version of the API.
@@ -140,8 +140,10 @@ const COLLAPSED_MAX: u64 = 200
 
 /// Replaces by `{x}` the words of every place that holds more than `FAN_OUT` of them.
 /// `collapsed` remembers those places from one run to the next, so a route keeps its name.
+/// The ones used last stay longest.
 pub fn collapse_names(mut routes: Vec<Vec<str>>, mut collapsed: Vec<str>) {
     let crowded: Vec<str> = []
+    let used: Vec<str> = []
     for depth in 0..MAX_SEGMENTS {
         let places: Map<str, Vec<str>> = Map.new()
         for segments in routes {
@@ -151,18 +153,26 @@ pub fn collapse_names(mut routes: Vec<Vec<str>>, mut collapsed: Vec<str>) {
             let most = most_words(segments, depth)
             if words.len() > most || words.contains(segments[depth].clone()) { continue }
             words.push(segments[depth].clone())
-            if words.len() > most {
-                crowded.push(prefix.clone())
-                if !collapsed.contains(prefix.clone()) && collapsed.len() < COLLAPSED_MAX { collapsed.push(prefix.clone()) }
-            }
+            if words.len() > most { crowded.push(prefix.clone()) }
             places.insert(prefix, words)
         }
         for segments in mut routes {
             if segments.len() <= depth || !may_be_name(segments, depth) { continue }
             let prefix = prefix_of(segments, depth)
-            if collapsed.contains(prefix.clone()) || crowded.contains(prefix) { segments[depth] = "{x}" }
+            if !collapsed.contains(prefix.clone()) && !crowded.contains(prefix.clone()) { continue }
+            segments[depth] = "{x}"
+            if !used.contains(prefix.clone()) { used.push(prefix) }
         }
     }
+    remember(mut collapsed, used)
+}
+
+/// Puts the places used now at the end of the memory; when it is full the longest unused leave.
+priv fn remember(mut collapsed: Vec<str>, used: [str]) {
+    let all = [place.clone() for place in collapsed if !used.any({ one => one == place })]
+    for place in used { all.push(place.clone()) }
+    let first = all.len().saturating_sub(COLLAPSED_MAX)
+    collapsed = [all[i].clone() for i in first..all.len()]
 }
 
 pub fn route_text(segments: [str]) -> str {

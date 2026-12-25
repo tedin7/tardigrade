@@ -17,6 +17,19 @@ pub fn parse_ms(s: str) -> f64 {
     (try std.num.parse_f64(s)).ok() ?? 0.0
 }
 
+/// The first `max` characters, counted as SQL's `left` counts them.
+pub fn first_chars(s: str, max: u64) -> str {
+    let b: [u8] = s
+    let seen: u64 = 0
+    for i in 0..b.len {
+        // Every byte but a continuation byte starts a character.
+        if b[i] & 0xC0 == 0x80 { continue }
+        if seen == max { return "${s[0..i]}" }
+        seen += 1
+    }
+    s.clone()
+}
+
 /// At most `max` bytes of `s`, cut at a character boundary and marked.
 pub fn shorten(s: str, max: u64) -> str {
     if s.len() <= max { return s.clone() }

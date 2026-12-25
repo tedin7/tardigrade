@@ -157,16 +157,18 @@ pub fn connections_measure(used: u64, most: u64) -> Measure {
 priv fn push_statistics(mut measures: Vec<Measure>, tables: [str], limits: Thresholds) {
     for line in tables {
         let f = line.split("\t")
-        let live = parse_count(f[3])
+        // A restart zeroes the live rows the counters have seen; the planner still remembers its own.
+        let live = std.num.max(parse_count(f[3]), if f.len() > 6 { parse_count(f[6]) } else { 0 })
         let changed = parse_count(f[4])
-        if live < limits.stats_rows || changed.to_f64() * 100.0 <= limits.stats_changed_pct * live.to_f64() { continue }
+        let never = f.len() > 5 && f[5] == "1"
+        if live < limits.stats_rows || !never && changed.to_f64() * 100.0 <= limits.stats_changed_pct * live.to_f64() { continue }
         measures.push(Measure {
             genre: .Statistics,
             identity: "${f[1]}/${f[2]}",
             title: "Statistiche vecchie: ${f[2]}",
             rows: live,
             changed,
-            never_analyzed: f.len() > 5 && f[5] == "1",
+            never_analyzed: never,
         })
     }
 }

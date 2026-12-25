@@ -138,10 +138,10 @@ pub fn ignored(text: str, ignore: [str]) -> bool {
     false
 }
 
-/// Longest title shown.
-const TITLE_MAX: u64 = 180
+/// A query is recognized by the beginning of its text, so its history holds however much a source sends.
+const IDENTITY_CHARS: u64 = 700
 
 pub fn query_sum(text: str, calls: u64, total_ms: f64) -> Sum {
-    let scrubbed = scrub_sql(text)
-    Sum { identity: query_identity(scrubbed), title: shorten(scrubbed, TITLE_MAX), calls, total_ms }
+    let identity = query_identity(scrub_sql(first_chars(text, IDENTITY_CHARS)))
+    Sum { identity, title: query_title(scrub_sql(text)), calls, total_ms }
 }

@@ -26,10 +26,10 @@ exit 0
 "#
 
 /// The report of one source read by its real script, with the fakes first in PATH.
-priv fn faked(name: str, source: str, memory: Memory, psql: str = FAKE_PSQL) -> (Report, Memory) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+priv fn faked(name: str, source: str, memory: Memory, psql: str = FAKE_PSQL, docker: str = FAKE_DOCKER) -> (Report, Memory) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
         let dir = "/tmp/tardigrade-fake-${name}"
         std.sys.Fs.make_dir_all(dir)?
-        write_atomic("${dir}/docker", FAKE_DOCKER, 0o755)?
+        write_atomic("${dir}/docker", docker, 0o755)?
         write_atomic("${dir}/psql", psql, 0o755)?
         write_atomic("${dir}/a.log", "x rt=1.0 \"GET /a HTTP/1.1\" 200\n", 0o644)?
         let config = config_of(r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [SOURCE]}]}"#.replace("SOURCE", source.replace("DIR", dir)))
@@ -186,5 +186,71 @@ test "a log copied aside and emptied is finished from its copy" {
         titles.sort()
         assert titles == ["/after", "/before"]
         assert !(report.fonti[0].nota ?? "").contains("parte")
+    }
+}
+
+/// A mongo whose log says more than a run can take: a few old queries, many big ones, a few new ones.
+priv const CHATTY_DOCKER: str = r#"#!/bin/sh
+case "$1" in
+inspect) echo true ;;
+logs) awk 'function q(c, n, pad, i) { for (i = 0; i < n; i++) printf "{\"msg\":\"Slow query\",\"pad\":\"%s\",\"attr\":{\"ns\":\"a.%s\",\"command\":{\"find\":\"%s\"},\"durationMillis\":900}}\n", pad, c, c }
+  BEGIN { p = sprintf("%1000s", ""); q("first", 5, ""); q("middle", 1000, p); q("last", 5, "") }' ;;
+esac
+"#
+
+test "of a mongo log too big to send, the newest slow queries are kept" {
+    provide { std.sys.Host } {
+        let (report, _) = faked("chatty", r#"{"kind": "mongo", "site": "s", "container": "mo"}"#, Memory {}, FAKE_PSQL, CHATTY_DOCKER)?
+        assert report.voci.any({ v => v.titolo.contains("a.last") })
+        assert !report.voci.any({ v => v.titolo.contains("a.first") })
+        assert (report.fonti[0].nota ?? "").contains("parte")
+    }
+}
+
+/// A `docker` whose reads of a log stop after LIMIT bytes, without saying so.
+priv const SHORT_DOCKER: str = r#"#!/bin/sh
+case "$1" in
+inspect) echo true ;;
+exec)
+  shift; [ "$1" = -i ] && shift; shift
+  case "$*" in *"tail -c"*) "$@" | head -c LIMIT; exit 0 ;; esac
+  exec "$@" ;;
+esac
+"#
+
+priv fn read_log(memory: Memory, limit: str) -> (Report, Memory) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let source = r#"{"kind": "pagine", "site": "s", "name": "web", "container": "w", "path": "DIR/s.log"}"#
+    faked("short", source, memory, FAKE_PSQL, SHORT_DOCKER.replace("LIMIT", limit))?
+}
+
+priv fn shell(script: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, script)
+    let _ = std.sys.run_capture_batch([cmd], 1)?
+}
+
+test "a read that comes back short moves the place only by what it got" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/tardigrade-fake-short"
+        std.sys.Fs.make_dir_all(dir)?
+        let first = "${text_lines("/early")}${text_lines("/early")}"
+        std.sys.write_text("${dir}/s.log", first)?
+        let (report, memory) = read_log(Memory {}, "100")?
+        assert report.fonti[0].ok && (report.fonti[0].nota ?? "").contains("parte")
+        assert memory.sources[0].offset == 100
+        let (_, caught_up) = read_log(memory, "1000000")?
+        let bytes: [u8] = first
+        assert caught_up.sources[0].offset == bytes.len
+
+        // The same while finishing a log that was rotated: its place is kept until it is read.
+        std.sys.write_text("${dir}/more", text_lines("/before"))?
+        std.sys.write_text("${dir}/new", text_lines("/after"))?
+        shell("cd ${dir} && cat more >> s.log && mv s.log s.log.1 && cat new > s.log")?
+        let (_, half) = read_log(caught_up, "100")?
+        assert half.sources[0].inode == caught_up.sources[0].inode && half.sources[0].offset == bytes.len + 100
+        let (rest, done) = read_log(half, "1000000")?
+        assert done.sources[0].inode != caught_up.sources[0].inode
+        assert rest.voci.any({ v => v.titolo == "/after" })
     }
 }

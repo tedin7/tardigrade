@@ -18,6 +18,9 @@ pub fn read_pages(body: str, status: i64, memory: SourceMemory, now: i64, spec: 
     let cut = false
     // The first read takes only the end of a log: it may start inside the window.
     let tail_only = false
+    // Where a read that came back short stopped, in the rotated file and in the current one.
+    let short_old: Option<u64> = .None
+    let short_current: Option<u64> = .None
     let oldest = now
     let since = now - window_of(memory, now) - SLACK
     for line in body.split("\n") {
@@ -27,6 +30,9 @@ pub fn read_pages(body: str, status: i64, memory: SourceMemory, now: i64, spec: 
             next.offset = parse_count(f[2])
         } else if f[0] == "V" {
             cut = true
+        } else if f[0] == "B" && f.len() == 3 {
+            cut = true
+            if f[1] == "old" { short_old = .Some(parse_count(f[2])) } else { short_current = .Some(parse_count(f[2])) }
         } else if f[0] == "P" {
             tail_only = true
         } else if f[0] == "L" && f.len() == 6 {
@@ -37,6 +43,12 @@ pub fn read_pages(body: str, status: i64, memory: SourceMemory, now: i64, spec: 
         }
     }
     if tail_only && oldest > since + SLACK { cut = true }
+    // The place moves only past what arrived, so the next run reads the rest.
+    if short_current is .Some(reached) { next.offset = reached }
+    if short_old is .Some(reached) {
+        next.inode = memory.inode.clone()
+        next.offset = reached
+    }
     let routes = [r.segments.clone() for r in requests]
     collapse_names(mut routes, mut next.collapsed)
     for i in 0..requests.len() { requests[i].segments = routes[i].clone() }

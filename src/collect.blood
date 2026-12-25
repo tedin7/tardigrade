@@ -117,9 +117,14 @@ priv fn push_postgres(mut script: str, box: str, limits: Thresholds) {
     script.push("dbs=$(echo \"select datname from pg_database where not datistemplate and datallowconn and datname <> 'postgres' order by 1;\" | pg ${box} postgres) || exit $?\n")
     // A database whose statistics fail is counted, the counters above are whole either way.
     script.push("for db in $$dbs; do\npg ${box} \"$$db\" <<'SQL' || printf 'F\\n'\n")
-    script.push("select /* tardigrade */ 'S', current_database(), schemaname || '.' || relname, n_live_tup, n_mod_since_analyze, (coalesce(last_analyze, last_autoanalyze) is null)::int\n")
-    script.push("from pg_stat_user_tables where n_live_tup >= ${limits.stats_rows} and n_mod_since_analyze > 0\n")
-    script.push("order by n_mod_since_analyze::float8 / greatest(n_live_tup, 1) desc limit 50;\n")
+    // Never analyzed means no statistics the planner can use, not an empty date: a restart empties it.
+    script.push("select /* tardigrade */ 'S', current_database(), s.schemaname || '.' || s.relname, s.n_live_tup, s.n_mod_since_analyze,\n")
+    script.push("  (c.reltuples < 0 or has_table_privilege(c.oid, 'SELECT') and not c.relrowsecurity\n")
+    script.push("    and not exists (select 1 from pg_stats p where p.schemaname = s.schemaname and p.tablename = s.relname))::int,\n")
+    script.push("  greatest(c.reltuples, 0)::bigint\n")
+    script.push("from pg_stat_user_tables s join pg_class c on c.oid = s.relid\n")
+    script.push("where c.relkind <> 'p' and greatest(s.n_live_tup, c.reltuples) >= ${limits.stats_rows}\n")
+    script.push("order by 6 desc, s.n_mod_since_analyze::float8 / greatest(s.n_live_tup, c.reltuples, 1) desc limit 50;\n")
     script.push("SQL\ndone\n")
 }
 
@@ -131,13 +136,17 @@ select /* tardigrade */ count(*) > 0 as counted from pg_extension where extname 
 select /* tardigrade */ to_regclass('pg_stat_statements_info') is not null as dated \gset
 \if :dated
 select /* tardigrade */ 'R', extract(epoch from stats_reset)::bigint from pg_stat_statements_info;
+\else
+-- No date of the last reset before PostgreSQL 14: the last start is the closest thing to one.
+select /* tardigrade */ 'R', extract(epoch from pg_postmaster_start_time())::bigint;
 \endif
 with q as materialized (
   select /* tardigrade */ queryid, calls, total_exec_time,
-    btrim(regexp_replace(left(query, 1200), '/\*([^*]|\*+[^*/])*\*+/|--[^\n\r]*', ' ', 'g'), E' \t\n\r(') as body
+    btrim(regexp_replace(left(query, 1200), '/\*([^*]|\*+[^*/])*\*+/|--[^\n\r]*', ' ', 'g'), E' \t\n\r(') as body,
+    left(query, 4500) as long
   from pg_stat_statements where queryid is not null and left(query, 1200) not like '%tardigrade%'),
 d as materialized (
-  select queryid, sum(calls) as calls, sum(total_exec_time) as total, max(body) as body from q
+  select queryid, sum(calls) as calls, sum(total_exec_time) as total, max(body) as body, max(long) as long from q
   where body ~* '^(select|insert|update|delete|with|merge)\M'
     and body !~* '(pg_stat_|pg_catalog|information_schema|pg_backend_pid|pg_database_size)'
   group by queryid),
@@ -147,13 +156,13 @@ top as (
 select /* tardigrade */ 'K', null::text, null::text, null::text, null::text
 union all (
   select 'Q', d.queryid::text, d.calls::text, round(d.total::numeric, 1)::text,
-    case when top.queryid is not null then left(regexp_replace(d.body, '[\t\n\r]+', ' ', 'g'), 700) end
+    case when top.queryid is not null then left(regexp_replace(btrim(regexp_replace(d.long, '/\*([^*]|\*+[^*/])*\*+/|--[^\n\r]*', ' ', 'g'), E' \t\n\r('), '[\t\n\r]+', ' ', 'g'), 4000) end
   from d left join top using (queryid) order by d.total desc limit 10000);
 \endif
 "#
 
 const CLICKHOUSE_HEAD: str = r#"SELECT /* tardigrade */ normalized_query_hash, count(), sum(query_duration_ms), quantile(0.95)(query_duration_ms), max(query_duration_ms),
-  substringUTF8(replaceRegexpAll(normalizeQuery(any(query)), '\\s+', ' '), 1, 700)
+  substringUTF8(replaceRegexpAll(normalizeQuery(any(query)), '\\s+', ' '), 1, 4000)
 FROM system.query_log
 WHERE event_date >= yesterday() AND event_time > now() - INTERVAL "#
 
@@ -165,7 +174,7 @@ FORMAT TSV
 "#
 
 /// The status of `docker logs` travels with its lines, so a read cut short is not taken for a quiet log.
-const MONGO_FILTER: str = r#"; printf '\ntardigrade-status %s\n' "$?"; } | LC_ALL=C grep -a -E '"Slow query"|^tardigrade-status ' | sed 's/"remote":"[^"]*",//' | LC_ALL=C awk '/^tardigrade-status /{st=$2+0; seen=1; next} {b+=length($0)+1; if (b>900000) {cut=1; next} print} END{if (cut) print "V"; exit (seen ? st : 1)}'
+const MONGO_FILTER: str = r#"; printf '\ntardigrade-status %s\n' "$?"; } | LC_ALL=C grep -a -E '"Slow query"|^tardigrade-status ' | sed 's/"remote":"[^"]*",//' | LC_ALL=C awk '/^tardigrade-status /{st=$2+0; seen=1; next} {line[++n]=$0; b+=length($0)+1; while (b>900000 && gone<n) {++gone; b-=length(line[gone])+1; delete line[gone]}} END{for (i=gone+1;i<=n;i++) print line[i]; if (gone) print "V"; exit (seen ? st : 1)}'
 "#
 
 const MONGO_CONNECTIONS: str = r#"const c = db.serverStatus().connections; print("C\t" + c.current + "\t" + (c.current + c.available))"#
@@ -174,7 +183,7 @@ const MONGO_CONNECTIONS: str = r#"const c = db.serverStatus().connections; print
 /// status: one that failed or was cut off stops the source, and the next run reads the same bytes again.
 const READ_LOG: str = r#"D() { if [ -n "$C" ]; then timeout 8 docker exec "$C" "$@"; else timeout 8 "$@"; fi; }
 part() {
-  { D sh -c '[ -r "$1" ] && tail -c "+$2" "$1" | head -c "$3"' sh "$1" "$2" "$3"; printf '\ntardigrade-status %s\n' "$?"; } | LC_ALL=C awk "$LOG"
+  { D sh -c '[ -r "$1" ] && tail -c "+$2" "$1" | head -c "$3"' sh "$1" "$2" "$3"; printf '\ntardigrade-status %s\n' "$?"; } | LC_ALL=C awk -v part="$4" -v at="$(($2 - 1))" -v want="$3" "$LOG"
 }
 cur=$(D sh -c "ls -t $P 2>/dev/null | head -n 1") || exit $?; [ -n "$cur" ] || exit 4
 seen=$(D stat -c '%i %s' "$cur") || exit $?
@@ -192,7 +201,7 @@ elif [ -n "$PI" ]; then
     osize=$(D stat -c '%s' "$old") || exit $?
     at=$PO
     [ $((osize - at)) -le 16777216 ] || { at=$((osize - 16777216)); printf 'V\n'; }
-    [ "$osize" -le "$at" ] || part "$old" $((at + 1)) $((osize - at)) || exit $?
+    [ "$osize" -le "$at" ] || part "$old" $((at + 1)) $((osize - at)) old || exit $?
   else
     printf 'V\n'
   fi
@@ -201,7 +210,7 @@ else
   if [ "$from" -gt 0 ]; then printf 'P\n'; else from=0; fi
 fi
 [ $((size - from)) -le 33554432 ] || { from=$((size - 33554432)); printf 'V\n'; }
-[ "$size" -le "$from" ] || part "$cur" $((from + 1)) $((size - from)) || exit $?
+[ "$size" -le "$from" ] || part "$cur" $((from + 1)) $((size - from)) current || exit $?
 printf 'O\t%s\t%s\n' "$ino" "$size"
 "#
 
@@ -221,6 +230,8 @@ function kv(k) {
 }
 BEGIN { BOT = "bot|crawl|spider|slurp|facebookexternalhit|preview|uptime|monitor|wget|curl|python|sonda|headless|scrapy|httpclient|go-http|scanner" }
 /^tardigrade-status / { status = $2 + 0; done = 1; next }
+# Bytes that arrived, plus the line break printed before the status.
+{ got += length($0) + 1 }
 {
   ts = ""; path = ""; st = ""; rt = ""; bot = 0
   if (substr($0, 1, 1) == "{") {
@@ -246,5 +257,9 @@ BEGIN { BOT = "bot|crawl|spider|slurp|facebookexternalhit|preview|uptime|monitor
   if (++n > 60000) { over = 1; next }
   printf "L\t%s\t%s\t%d\t%d\t%s\n", ts, st, rt * 1000, bot, substr(path, 1, 300)
 }
-END { if (over) print "V"; exit (done ? status : 1) }
+END {
+  if (over) print "V"
+  if (done && got - 1 < want) printf "B\t%s\t%.0f\n", part, at + got - 1
+  exit (done ? status : 1)
+}
 "#

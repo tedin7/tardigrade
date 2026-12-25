@@ -36,3 +36,44 @@ test "a first read that starts inside the window says it is partial" {
         assert (report.fonti[0].nota ?? "") == note
     }
 }
+
+/// A query longer than a title: what it reads comes after a long list of columns.
+priv fn long_query() -> str {
+    let columns = std.text.join(["r.column_number_${i}" for i in 0..60], ", ")
+    "WITH recent AS (SELECT * FROM events) SELECT EXTRACT(epoch FROM r.at), ${columns}, r.a IS DISTINCT FROM r.b FROM recent r JOIN stations s ON s.id = r.station WHERE r.name = 'Mario Rossi'"
+}
+
+test "a long query keeps in its title the tables it reads" {
+    let title = query_sum(long_query(), 1, 1.0).title
+    assert title.starts_with("WITH recent AS (SELECT * FROM events)")
+    assert title.ends_with("(...) FROM events JOIN stations")
+    assert title.len() <= 400 && !title.contains("Mario")
+}
+
+test "a long query keeps its history however much of its text is sent" {
+    let text = long_query()
+    assert query_sum(text, 1, 1.0).identity == query_sum("${text[0..700]}", 1, 1.0).identity
+}
+
+/// The statistics rows of a database: table, live rows, changed, never analyzed, rows the planner knows.
+priv fn statistics_of(rows: [str]) -> Vec<str> {
+    let body = "X\t0\n${std.text.join(["S\tfc\t${row}\n" for row in rows], "")}"
+    let config = config_of(r#"{"hosts": [{"name": "h", "ssh": "local", "sources": [{"kind": "postgres", "site": "s", "container": "pg"}]}]}"#)
+    let (report, _) = assemble(config, [Answer.Text { text: marked(0, body, 0) }], Memory {}, 1798700400, 1)
+    ["${v.titolo} | ${v.motivo}" for v in report.voci]
+}
+
+test "a restart that zeroes the counters does not make big analyzed tables look stale" {
+    // fcclub the day after a restart: every live row is also a change, the planner still knows millions.
+    assert statistics_of([
+        "public.match_clubs\t135146\t135146\t0\t5559002",
+        "public.member_snapshots\t144630\t144630\t0\t5184720",
+    ]).len() == 0
+}
+
+test "a table is never analyzed only when the planner knows nothing about it" {
+    let got = statistics_of(["public.raw\t60000\t10\t1\t0", "public.small\t40000\t40000\t1\t0", "public.stale\t10000\t300000\t0\t900000"])
+    assert got.len() == 2
+    assert got.any({ one => one.starts_with("Statistiche vecchie: public.raw | mai analizzata: 60.000 righe") })
+    assert got.any({ one => one.starts_with("Statistiche vecchie: public.stale") && !one.contains("mai") })
+}
