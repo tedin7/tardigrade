@@ -72,7 +72,9 @@ All in `src/judge.blood`; any of them can be set under `thresholds` in the confi
 
 Nothing that names a person is written. Query texts lose literals and comments. Redis keys keep the word before the first `:`; a key without one is `{x}`. Mongo gives field names, not values. Paths lose the query string on the host itself; numbers, codes, long random words, what follows a word about people or secrets (`users`, `utenti`, `benutzer`, `reset`, `token`, `verify`, `invite`, `share` and more), and places with many different words become `{x}`; add your own words with `"name_words": ["..."]`; a route asked fewer than 5 times is never written.
 
-This is a heuristic for paths: a name written as one plain lowercase word, in a place with few different words and not after a word like `player` or `user`, would stay.
+This is a heuristic for paths: a name written as one plain lowercase word, in a place with few different words and not after a word like `player` or `user`, would stay. Right after the language or the API version a site keeps up to 40 section names; deeper, up to 8.
+
+A log that is copied aside and emptied (`copytruncate`) is finished from its `.1` copy. One that is renamed and compressed at once loses the lines written since the last run: the source then says it was read in part.
 
 ## Limits
 
