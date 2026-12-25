@@ -159,3 +159,32 @@ test "a database whose statistics fail is said, the others are read" {
         assert report.voci.any({ v => v.titolo == "Statistiche vecchie: public.t" })
     }
 }
+
+priv fn text_lines(route: str) -> str {
+    let out = ""
+    for _ in 0..5 { out.push("x rt=0.5 \"GET ${route} HTTP/1.1\" 200\n") }
+    out
+}
+
+test "a log copied aside and emptied is finished from its copy" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/tardigrade-fake-truncated"
+        std.sys.Fs.make_dir_all(dir)?
+        let source = r#"{"kind": "pagine", "site": "s", "name": "web", "path": "DIR/t.log"}"#
+        let first = "${text_lines("/early")}${text_lines("/early")}"
+        std.sys.write_text("${dir}/t.log", first)?
+        let (_, memory) = faked("truncated", source, Memory {})?
+        // What logrotate's copytruncate does: the copy gets everything, the file is emptied in place.
+        std.sys.write_text("${dir}/more", text_lines("/before"))?
+        std.sys.write_text("${dir}/new", text_lines("/after"))?
+        let rotate = std.sys.command("sh")
+        std.sys.arg(mut rotate, "-c")
+        std.sys.arg(mut rotate, "cd ${dir} && cat t.log more > t.log.1 && cat new > t.log")
+        let _ = std.sys.run_capture_batch([rotate], 1)?
+        let (report, _) = faked("truncated", source, memory)?
+        let titles = [v.titolo.clone() for v in report.voci]
+        titles.sort()
+        assert titles == ["/after", "/before"]
+        assert !(report.fonti[0].nota ?? "").contains("parte")
+    }
+}

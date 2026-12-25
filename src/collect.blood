@@ -184,7 +184,11 @@ if [ "$ino" = "$PI" ] && [ "$size" -ge "$PO" ]; then from=$PO
 elif [ -n "$PI" ]; then
   list=$(D sh -c "ls -i $P $P.1 2>/dev/null; true") || exit $?
   old=$(printf '%s\n' "$list" | awk -v i="$PI" '$1 == i { print $2; exit }')
-  if [ -n "$old" ] && [ "$old" != "$cur" ]; then
+  # The same file but shorter: it was copied aside and emptied, so the rest is in the copy.
+  if [ "$old" = "$cur" ]; then
+    old=$(D sh -c '[ -f "$1.1" ] && [ "$(stat -c %s "$1.1")" -ge "$2" ] && echo "$1.1"; true' sh "$cur" "$PO") || exit $?
+  fi
+  if [ -n "$old" ]; then
     osize=$(D stat -c '%s' "$old") || exit $?
     at=$PO
     [ $((osize - at)) -le 16777216 ] || { at=$((osize - 16777216)); printf 'V\n'; }
