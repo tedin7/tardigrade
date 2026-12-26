@@ -4,7 +4,7 @@ namespace tardigrade
 /// One thing to read on a host.
 @derive(std.Json)
 pub struct SourceSpec {
-    /// `postgres`, `clickhouse`, `mongo`, `redis` or `pagine` (access log with request times).
+    /// `postgres`, `mysql`, `clickhouse`, `mongo`, `redis` or `pagine` (access log with request times).
     kind: str
     site: str
     name: str = ""
@@ -72,7 +72,7 @@ pub fn source_id(host: HostSpec, source: SourceSpec) -> str {
 }
 
 priv fn check_source(s: SourceSpec) fails { BadConfig } {
-    let known: Vec<str> = ["postgres", "clickhouse", "mongo", "redis", "pagine"]
+    let known: Vec<str> = ["postgres", "mysql", "clickhouse", "mongo", "redis", "pagine"]
     if !known.contains(s.kind.clone()) { fail BadConfig { text: "unknown source kind ${s.kind}" } }
     if s.no_times { return }
     if s.kind != "pagine" && s.container.len() == 0 { fail BadConfig { text: "a ${s.kind} source needs a container" } }

@@ -40,12 +40,23 @@ pub struct Voce {
 }
 
 @derive(std.Json)
+pub struct Correlazione {
+    sito: str
+    endpoint: str
+    endpoint_ms: Option<f64>
+    causa_db: str
+    causa_genere: str
+    causa_stato: str
+}
+
+@derive(std.Json)
 pub struct Report {
     versione: u64 = 1
     generato: str
     durata_ms: u64
     fonti: Vec<Fonte>
     voci: Vec<Voce>
+    correlazioni: Vec<Correlazione> = []
 }
 
 /// Most entries in the file, and most `ok` entries of one source.

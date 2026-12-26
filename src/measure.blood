@@ -2,7 +2,7 @@
 namespace tardigrade
 
 @derive(Copy, std.Eq)
-pub enum Genre { Query, Endpoint, Connections, Statistics }
+pub enum Genre { Query, Endpoint, Connections, Statistics, Locks, Indexes, Health }
 
 pub fn genre_name(g: Genre) -> str {
     match g {
@@ -10,6 +10,9 @@ pub fn genre_name(g: Genre) -> str {
         .Endpoint => "endpoint",
         .Connections => "connessioni",
         .Statistics => "statistiche",
+        .Locks => "blocchi",
+        .Indexes => "indici",
+        .Health => "salute",
     }
 }
 
@@ -37,6 +40,10 @@ pub struct Measure {
     /// The source logs only operations that were already slow: `calls` and `mean_ms` count those alone.
     slow_only: bool = false
     window_s: u64 = 0
+    /// Sub-classification for locks, indexes, and health checks.
+    subkind: str = ""
+    /// Size in MiB (e.g. unused index size) or XID age in millions.
+    size_mb: u64 = 0
 }
 
 /// Measures taken from a slow log. No share: the time of all the other calls is unknown.

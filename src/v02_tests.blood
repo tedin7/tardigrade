@@ -1,0 +1,93 @@
+//! v0.2.0 feature tests: Postgres locks/bloat/XID/cache/replication/unused-indexes, MySQL, correlation, exports.
+namespace tardigrade
+
+priv fn section(i: u64, body: str) -> str {
+    "\u{001e}S ${i}\n${body}\n\u{001e}E ${i} 0\n"
+}
+
+test "postgres detects blocking locks, idle-in-tx, bloat, xid wraparound, low cache hit, replication lag, and unused indexes" {
+    let spec = SourceSpec { kind: "postgres", site: "shop", container: "pg-shop" }
+    let body = "X\t0\nU\t100000\nC\t15\t100\n"
+    body.push("L\tlock\t4\t42000\tUPDATE orders SET status = 'paid' WHERE email = 'alice@example.com'\n")
+    body.push("L\tidle_tx\t2\t95000\tSELECT * FROM users WHERE token = 'secret123'\n")
+    body.push("H\tshopdb\t80000\t20000\t1200000000\n")
+    body.push("G\tstandby1\t150000\n")
+    body.push("S\tshopdb\tpublic.events\t100000\t5000\t0\t100000\t120000\n")
+    body.push("I\tshopdb\tpublic.events\tidx_events_legacy\t64\t100000\n")
+    let cfg = Config { hosts: [HostSpec { name: "h1", sources: [spec] }] }
+    let (report, _) = assemble(cfg, [.Text { text: section(0, body) }], Memory {}, 1_766_620_000, 120)
+    // PII literals must be scrubbed from lock queries
+    let full = std.json.encode(report)
+    assert !full.contains("alice@example.com")
+    assert !full.contains("secret123")
+    assert report.voci.any { v => v.genere == "blocchi" && v.stato == "critico" && v.titolo.contains("Lock bloccante") }
+    assert report.voci.any { v => v.genere == "blocchi" && v.stato == "attenzione" && v.titolo.contains("Transazione aperta") }
+    assert report.voci.any { v => v.genere == "salute" && v.stato == "critico" && v.titolo.contains("Bloat tabella") }
+    assert report.voci.any { v => v.genere == "salute" && v.stato == "critico" && v.titolo.contains("XID wraparound") }
+    assert report.voci.any { v => v.genere == "salute" && v.stato == "critico" && v.titolo.contains("Cache hit basso") }
+    assert report.voci.any { v => v.genere == "salute" && v.stato == "critico" && v.titolo.contains("Ritardo replica") }
+    assert report.voci.any { v => v.genere == "indici" && v.stato == "attenzione" && v.titolo.contains("idx_events_legacy") }
+}
+
+test "unused indexes are suppressed after a recent postgres restart (< 24h uptime)" {
+    let spec = SourceSpec { kind: "postgres", site: "shop", container: "pg-shop" }
+    let body = "X\t0\nU\t3600\nC\t5\t100\nI\tshopdb\tpublic.events\tidx_events_legacy\t64\t100000\n"
+    let cfg = Config { hosts: [HostSpec { name: "h1", sources: [spec] }] }
+    let (report, _) = assemble(cfg, [.Text { text: section(0, body) }], Memory {}, 1_766_620_000, 50)
+    assert !report.voci.any { v => v.genere == "indici" }
+}
+
+test "mysql computes digest deltas across runs and reports connections" {
+    let spec = SourceSpec { kind: "mysql", site: "store", container: "mysql-store" }
+    let cfg = Config { hosts: [HostSpec { name: "h1", sources: [spec] }] }
+    let b1 = "C\t20\t100\nX\t1\nQ\td1\t10\t2000.0\tSELECT * FROM orders WHERE id = ?\n"
+    let (_, mem1) = assemble(cfg, [.Text { text: section(0, b1) }], Memory {}, 1_766_620_000, 40)
+    let b2 = "C\t88\t100\nX\t1\nQ\td1\t20\t62000.0\tSELECT * FROM orders WHERE id = ?\n"
+    let (r2, _) = assemble(cfg, [.Text { text: section(0, b2) }], move mem1, 1_766_620_600, 45)
+    assert r2.voci.any { v => v.tipo == "mysql" && v.genere == "query" && v.stato == "critico" }
+    assert r2.voci.any { v => v.tipo == "mysql" && v.genere == "connessioni" && v.stato == "critico" }
+}
+
+test "cross-layer correlation links slow endpoint to simultaneous slow DB on same site" {
+    let pg = SourceSpec { kind: "postgres", site: "rail", container: "pg-rail" }
+    let web = SourceSpec { kind: "pagine", site: "rail", path: "/var/log/nginx/access.log" }
+    let cfg = Config { hosts: [HostSpec { name: "h1", sources: [pg, web] }] }
+    let pg_body = "X\t0\nU\t100000\nC\t90\t100\n"
+    let web_body = ""
+    for _ in 0..25 {
+        web_body.push("L\t2026-12-25T00:05:00Z\t200\t3500\t0\t/api/trains/42\n")
+    }
+    web_body.push("O\t100\t500\n")
+    let combined = "${section(0, pg_body)}${section(1, web_body)}"
+    let (report, _) = assemble(cfg, [.Text { text: combined }], Memory {}, 1_766_621_400, 80)
+    assert report.correlazioni.len() == 1
+    assert report.correlazioni[0].sito == "rail"
+    assert report.correlazioni[0].causa_genere == "connessioni"
+    assert report.voci.any { v => v.genere == "endpoint" && (v.consiglio ?? "").contains("probabile causa DB") }
+}
+
+test "exporters render valid Prometheus, Markdown, and XSS-safe HTML" {
+    let report = Report {
+        generato: "2026-12-26T14:00:00Z",
+        durata_ms: 4200,
+        fonti: [Fonte { id: "h1/pg", macchina: "h1", sito: "app", tipo: "postgres", ok: true, errore: .None, letto_il: .Some("2026-12-26T14:00:00Z"), finestra_s: .Some(600), nota: .None }],
+        voci: [Voce {
+            id: "abc123def456", fonte: "h1/pg", sito: "app", tipo: "postgres", genere: "query",
+            titolo: "SELECT '<script>alert(1)</script>' FROM t",
+            chiamate: .Some(10), media_ms: .Some(6100.0), p95_ms: .None, max_ms: .None,
+            totale_s: .Some(61.0), quota_pct: .Some(50.0), prima_ms: .None, volte: .None,
+            solo_lente: false, stato: "critico", motivo: "media 6,1 s", consiglio: .Some("check plan"),
+            dal: "2026-12-26T13:50:00Z", andamento: [],
+        }],
+        correlazioni: [],
+    }
+    let prom = render_prom(report)
+    assert prom.contains("tardigrade_scan_duration_ms 4200")
+    assert prom.contains("tardigrade_items_total{state=\"critico\"} 1")
+    let md = render_markdown(report)
+    assert md.contains("Active Issues")
+    assert md.contains("4200 ms")
+    let html = render_html(report)
+    assert !html.contains("<script>")
+    assert html.contains("&lt;script&gt;")
+}

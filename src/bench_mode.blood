@@ -1,0 +1,188 @@
+//! Built-in corpus benchmarks for apples-to-apples comparison against Python/Perl/Go/Rust/C tools.
+namespace tardigrade
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn contains_ci(b: [u8], needle: [u8]) -> bool {
+    if needle.len == 0 || needle.len > b.len { return false }
+    let limit = b.len - needle.len + 1
+    let first = needle[0]
+    let i: u64 = 0
+    while i < limit {
+        if ascii_lower_byte(b[i]) == first {
+            let ok = for j in 1..needle.len {
+                if ascii_lower_byte(b[i + j]) != needle[j] { break false }
+            } else {
+                true
+            }
+            if ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_bot_bytes(b: [u8]) -> bool {
+    contains_ci(b, "bot") || contains_ci(b, "crawl") || contains_ci(b, "spider") || contains_ci(b, "curl")
+        || contains_ci(b, "python") || contains_ci(b, "wget") || contains_ci(b, "headless") || contains_ci(b, "scanner")
+}
+
+priv fn ends_with_ci(b: [u8], suffix: [u8]) -> bool {
+    if suffix.len > b.len { return false }
+    let off = b.len - suffix.len
+    for i in 0..suffix.len {
+        if ascii_lower_byte(b[off + i]) != suffix[i] { return false }
+    }
+    true
+}
+
+priv fn is_static_asset_bytes(b: [u8]) -> bool {
+    ends_with_ci(b, ".js") || ends_with_ci(b, ".css") || ends_with_ci(b, ".png") || ends_with_ci(b, ".jpg")
+        || ends_with_ci(b, ".svg") || ends_with_ci(b, ".ico") || ends_with_ci(b, ".woff2") || ends_with_ci(b, ".map")
+        || ends_with_ci(b, ".webp") || ends_with_ci(b, ".avif")
+}
+
+priv fn find_sub(b: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.len == 0 || from + needle.len > b.len { return .None }
+    let limit = b.len - needle.len + 1
+    let first = needle[0]
+    let i = from
+    while i < limit {
+        if b[i] == first && b[i..i + needle.len].eq(needle) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_rt_ms(b: [u8], from: u64) -> Option<u64> {
+    let i = from
+    let whole: u64 = 0
+    let frac: u64 = 0
+    let frac_scale: u64 = 100
+    let digits: u64 = 0
+    while i < b.len && is_digit(b[i]) {
+        whole = whole * 10 + (b[i] - '0').to_u64()
+        digits += 1
+        i += 1
+    }
+    if i < b.len && b[i] == '.' {
+        i += 1
+        while i < b.len && is_digit(b[i]) {
+            if frac_scale > 0 {
+                frac += (b[i] - '0').to_u64() * frac_scale
+                frac_scale /= 10
+            }
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 { return .None }
+    .Some(whole * 1000 + frac)
+}
+
+/// Fast byte parser for Nginx combined-with-rt lines (`"GET /path?q=1 HTTP/1.1" 200 ... rt=0.123`).
+priv fn parse_bench_log_line(line: str) -> Option<(str, u64)> {
+    let b: [u8] = line
+    if b.len < 20 { return .None }
+    let .Some(q1) = find_sub(b, "\"", 0) else { return .None }
+    let .Some(sp1) = find_sub(b, " ", q1 + 1) else { return .None }
+    let .Some(sp2) = find_sub(b, " ", sp1 + 1) else { return .None }
+    let .Some(q2) = find_sub(b, "\"", sp2 + 1) else { return .None }
+    // Status code follows `" `
+    let st_start = q2 + 2
+    if st_start + 3 > b.len { return .None }
+    if b[st_start] == '4' && b[st_start + 1] == '9' && b[st_start + 2] == '9' { return .None }
+    if b[st_start] == '1' && b[st_start + 1] == '0' && b[st_start + 2] == '1' { return .None }
+    let .Some(rt_pos) = find_sub(b, " rt=", q2) else { return .None }
+    let .Some(ms) = parse_rt_ms(b, rt_pos + 4) else { return .None }
+    // Strip query string / fragment before returning path
+    let p_end = sp2
+    for k in sp1 + 1..sp2 {
+        if b[k] == '?' || b[k] == '#' {
+            p_end = k
+            break
+        }
+    }
+    let p_bytes = b[sp1 + 1..p_end]
+    if p_bytes.len == 0 || is_static_asset_bytes(p_bytes) { return .None }
+    if find_sub(p_bytes, "/ws", 0) is .Some(_) || find_sub(p_bytes, "/sse", 0) is .Some(_) || find_sub(p_bytes, "/stream", 0) is .Some(_) { return .None }
+    if is_bot_bytes(b) { return .None }
+    .Some(("${line[sp1 + 1..p_end]}", ms))
+}
+
+/// Benchmarks full Nginx log parsing + PII route redaction + p95 aggregation on `path`.
+pub fn run_bench_logs(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let content = try { std.sys.Fs.read_text(path)? } catch { _ => fail Problem { text: "cannot read ${path}" } }
+    let total_bytes = content.len()
+    let t0 = std.sys.Clock.now()
+    let lines: u64 = 0
+    let kept: u64 = 0
+    let at: Map<str, u64> = Map.new()
+    let buckets: Vec<Vec<u64>> = []
+    let extra: Vec<str> = []
+    let b: [u8] = content
+    let start: u64 = 0
+    while start < b.len {
+        let end = start
+        while end < b.len && b[end] != '\n' { end += 1 }
+        if end > start {
+            lines += 1
+            let line = "${content[start..end]}"
+            if parse_bench_log_line(line) is .Some((raw_path, ms)) {
+                kept += 1
+                let segs = route_segments(raw_path, extra)
+                let route = route_text(segs)
+                if at.get_cloned(route.clone()) is .Some(idx) {
+                    buckets[idx].push(ms)
+                } else {
+                    at.insert(route, buckets.len())
+                    buckets.push([ms])
+                }
+            }
+        }
+        start = end + 1
+    }
+    let route_count: u64 = 0
+    let top_p95: u64 = 0
+    for i in 0..buckets.len() {
+        if buckets[i].len() < ROUTE_MIN { continue }
+        route_count += 1
+        buckets[i].sort()
+        let rank = (buckets[i].len() * 95 + 99) / 100
+        let p95 = buckets[i][rank - 1]
+        if p95 > top_p95 { top_p95 = p95 }
+    }
+    let parse_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    let out = "{\"engine\":\"tardigrade-blood\",\"lines\":${lines},\"bytes\":${total_bytes},\"kept\":${kept},\"routes\":${route_count},\"top_p95_ms\":${top_p95},\"parse_ms\":${round1(parse_ms)}}\n"
+    try { std.sys.Stdio.write_out(out)? } catch { e => fail Problem { text: "writing: ${e}" } }
+}
+
+/// Benchmarks SQL PII scrubbing + normalization + title extraction + BLAKE3 fingerprinting on `path`.
+pub fn run_bench_sql(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    let content = try { std.sys.Fs.read_text(path)? } catch { _ => fail Problem { text: "cannot read ${path}" } }
+    let total_bytes = content.len()
+    let t0 = std.sys.Clock.now()
+    let queries: u64 = 0
+    let shapes: Set<str> = Set.new()
+    let b: [u8] = content
+    let start: u64 = 0
+    while start < b.len {
+        let end = start
+        while end < b.len && b[end] != '\n' { end += 1 }
+        if end > start {
+            queries += 1
+            let line = "${content[start..end]}"
+            let scrubbed = scrub_sql(line)
+            let ident = query_identity(first_chars(scrubbed, IDENTITY_CHARS))
+            let _ = query_title(scrubbed)
+            let fp = fingerprint("bench/pg", "query", ident)
+            let _ = shapes.insert(fp)
+        }
+        start = end + 1
+    }
+    let parse_ms = (std.sys.Clock.now() - t0).to_f64() / 1_000_000.0
+    let out = "{\"engine\":\"tardigrade-blood\",\"queries\":${queries},\"bytes\":${total_bytes},\"unique_shapes\":${shapes.len()},\"parse_ms\":${round1(parse_ms)}}\n"
+    try { std.sys.Stdio.write_out(out)? } catch { e => fail Problem { text: "writing: ${e}" } }
+}

@@ -73,6 +73,8 @@ priv fn push_source(mut script: str, source: SourceSpec, memory: SourceMemory, n
     let box = source.container.clone()
     if source.kind == "postgres" {
         push_postgres(mut script, box, limits)
+    } else if source.kind == "mysql" {
+        push_mysql(mut script, box)
     } else if source.kind == "clickhouse" {
         // Asked first: a query on a missing table is an error in the server's log at every run.
         script.push("has=$(timeout 5 docker exec ${box} clickhouse-client -q 'EXISTS TABLE system.query_log') || exit $?\n")
@@ -121,15 +123,74 @@ priv fn push_postgres(mut script: str, box: str, limits: Thresholds) {
     script.push("select /* tardigrade */ 'S', current_database(), s.schemaname || '.' || s.relname, s.n_live_tup, s.n_mod_since_analyze,\n")
     script.push("  (c.reltuples < 0 or has_table_privilege(c.oid, 'SELECT') and not c.relrowsecurity\n")
     script.push("    and not exists (select 1 from pg_stats p where p.schemaname = s.schemaname and p.tablename = s.relname))::int,\n")
-    script.push("  greatest(c.reltuples, 0)::bigint\n")
+    script.push("  greatest(c.reltuples, 0)::bigint, coalesce(s.n_dead_tup, 0)::bigint\n")
     script.push("from pg_stat_user_tables s join pg_class c on c.oid = s.relid\n")
     script.push("where c.relkind <> 'p' and greatest(s.n_live_tup, c.reltuples) >= ${limits.stats_rows}\n")
-    script.push("order by 6 desc, s.n_mod_since_analyze::float8 / greatest(s.n_live_tup, c.reltuples, 1) desc limit 50;\n")
+    script.push("order by 6 desc, greatest(s.n_mod_since_analyze, s.n_dead_tup)::float8 / greatest(s.n_live_tup, c.reltuples, 1) desc limit 50;\n")
+    script.push("select /* tardigrade */ 'I', current_database(), s.schemaname || '.' || s.relname, s.indexrelname,\n")
+    script.push("  (pg_relation_size(s.indexrelid) / 1048576)::bigint, greatest(t.n_live_tup, c.reltuples, 0)::bigint\n")
+    script.push("from pg_stat_user_indexes s\n")
+    script.push("join pg_index i on i.indexrelid = s.indexrelid\n")
+    script.push("join pg_stat_user_tables t on t.relid = s.relid\n")
+    script.push("join pg_class c on c.oid = s.relid\n")
+    script.push("where s.idx_scan = 0 and not i.indisunique and not i.indisprimary\n")
+    script.push("  and not exists (select 1 from pg_constraint con where con.conindid = s.indexrelid)\n")
+    script.push("  and pg_relation_size(s.indexrelid) >= (${limits.unused_index_mb}::bigint * 1048576)\n")
+    script.push("  and greatest(t.n_live_tup, c.reltuples) >= ${limits.stats_rows}\n")
+    script.push("order by pg_relation_size(s.indexrelid) desc limit 10;\n")
     script.push("SQL\ndone\n")
 }
 
+priv fn push_mysql(mut script: str, box: str) {
+    script.push("timeout 8 docker exec -i ${box} sh -c '")
+    script.push(r#"BIN=$(command -v mariadb || command -v mysql) || exit 5; "#)
+    script.push(r#"U="${MYSQL_USER:-root}"; P="${MYSQL_ROOT_PASSWORD:-${MYSQL_PASSWORD:-}}"; "#)
+    script.push(r#"if [ -n "$P" ]; then MYSQL_PWD="$P" exec "$BIN" -N -B -u "$U"; else exec "$BIN" -N -B -u "$U"; fi"#)
+    script.push("' <<'SQL'\n")
+    script.push(MYSQL_QUERY)
+    script.push("SQL\n")
+}
+
+const MYSQL_QUERY: str = r#"SELECT 'C', (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'),
+  (SELECT VARIABLE_VALUE FROM performance_schema.global_variables WHERE VARIABLE_NAME = 'max_connections');
+SELECT 'X', (SELECT CASE WHEN @@performance_schema = 1 THEN 1 ELSE 0 END);
+SELECT 'Q', DIGEST, COUNT_STAR, ROUND(SUM_TIMER_WAIT / 1000000000, 1),
+  LEFT(REPLACE(REPLACE(REPLACE(COALESCE(DIGEST_TEXT, ''), '\t', ' '), '\n', ' '), '\r', ' '), 4000)
+FROM performance_schema.events_statements_summary_by_digest
+WHERE SCHEMA_NAME IS NOT NULL
+  AND SCHEMA_NAME NOT IN ('mysql', 'information_schema', 'performance_schema', 'sys')
+  AND DIGEST IS NOT NULL
+  AND DIGEST_TEXT NOT LIKE '%tardigrade%'
+ORDER BY SUM_TIMER_WAIT DESC LIMIT 200;
+"#
+
 const PG_CLUSTER: str = r#"select /* tardigrade */ 'X', count(*) from pg_extension where extname = 'pg_stat_statements';
+select /* tardigrade */ 'U', extract(epoch from now() - pg_postmaster_start_time())::bigint;
 select /* tardigrade */ 'C', count(*), current_setting('max_connections') from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid();
+select /* tardigrade */ 'L', 'lock', count(*)::text,
+  round(max(extract(epoch from now() - query_start) * 1000)::numeric, 1)::text,
+  left(regexp_replace(coalesce(max(query), ''), '[\t\n\r]+', ' ', 'g'), 1200)
+from pg_stat_activity
+where backend_type = 'client backend' and pid <> pg_backend_pid()
+  and cardinality(pg_blocking_pids(pid)) > 0
+  and now() - query_start >= interval '5 seconds'
+having count(*) > 0;
+select /* tardigrade */ 'L', 'idle_tx', count(*)::text,
+  round(max(extract(epoch from now() - xact_start) * 1000)::numeric, 1)::text,
+  left(regexp_replace(coalesce(max(query), ''), '[\t\n\r]+', ' ', 'g'), 1200)
+from pg_stat_activity
+where backend_type = 'client backend' and pid <> pg_backend_pid()
+  and state like 'idle in transaction%'
+  and xact_start is not null
+  and now() - xact_start >= interval '60 seconds'
+having count(*) > 0;
+select /* tardigrade */ 'H', d.datname, coalesce(s.blks_hit, 0)::text, coalesce(s.blks_read, 0)::text, age(d.datfrozenxid)::text
+from pg_database d left join pg_stat_database s on s.datid = d.oid
+where not d.datistemplate and d.datallowconn and d.datname <> 'postgres';
+select /* tardigrade */ 'G', coalesce(nullif(application_name, ''), 'replica'),
+  round(coalesce(extract(epoch from replay_lag) * 1000, 0)::numeric, 1)::text
+from pg_stat_replication
+where replay_lag is not null;
 -- Without the extension the queries below would only fill the server's log with errors.
 select /* tardigrade */ count(*) > 0 as counted from pg_extension where extname = 'pg_stat_statements' \gset
 \if :counted

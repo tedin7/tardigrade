@@ -8,11 +8,16 @@ struct PgRows {
     extension: bool = false
     counted: bool = false
     reset: i64 = 0
+    uptime_s: u64 = 0
     used: Option<u64> = .None
     most: u64 = 0
     /// `queryid, calls, total_ms, text` of each query.
     queries: Vec<str> = []
     tables: Vec<str> = []
+    locks: Vec<str> = []
+    health: Vec<str> = []
+    replicas: Vec<str> = []
+    indexes: Vec<str> = []
     unread_databases: u64 = 0
 }
 
@@ -59,7 +64,12 @@ pub fn read_postgres(body: str, memory: SourceMemory, now: i64, spec: SourceSpec
     }
     reading.memory = next
     push_connections(mut reading.measures, rows)
-    push_statistics(mut reading.measures, rows.tables, limits)
+    push_locks(mut reading.measures, rows.locks)
+    push_statistics_and_bloat(mut reading.measures, rows.tables, limits)
+    push_health(mut reading.measures, rows.health, rows.replicas, limits)
+    if rows.uptime_s >= limits.unused_index_uptime_s {
+        push_unused_indexes(mut reading.measures, rows.indexes, limits)
+    }
     reading
 }
 
@@ -72,6 +82,16 @@ priv fn pg_rows(body: str) -> PgRows {
             rows.queries.push(line.clone())
         } else if f[0] == "S" && f.len() >= 5 {
             rows.tables.push(line.clone())
+        } else if f[0] == "L" && f.len() >= 4 {
+            rows.locks.push(line.clone())
+        } else if f[0] == "H" && f.len() >= 5 {
+            rows.health.push(line.clone())
+        } else if f[0] == "G" && f.len() >= 3 {
+            rows.replicas.push(line.clone())
+        } else if f[0] == "I" && f.len() >= 6 {
+            rows.indexes.push(line.clone())
+        } else if f[0] == "U" && f.len() >= 2 {
+            rows.uptime_s = parse_count(f[1])
         } else if f[0] == "X" && f.len() >= 2 {
             rows.extension = f[1] != "0"
         } else if f[0] == "C" && f.len() >= 3 {
@@ -153,22 +173,134 @@ pub fn connections_measure(used: u64, most: u64) -> Measure {
     }
 }
 
-/// Tables large enough whose statistics are older than the threshold allows.
-priv fn push_statistics(mut measures: Vec<Measure>, tables: [str], limits: Thresholds) {
+/// Tables large enough whose statistics are stale or whose dead-tuple bloat is high.
+priv fn push_statistics_and_bloat(mut measures: Vec<Measure>, tables: [str], limits: Thresholds) {
     for line in tables {
         let f = line.split("\t")
         // A restart zeroes the live rows the counters have seen; the planner still remembers its own.
         let live = std.num.max(parse_count(f[3]), if f.len() > 6 { parse_count(f[6]) } else { 0 })
         let changed = parse_count(f[4])
         let never = f.len() > 5 && f[5] == "1"
-        if live < limits.stats_rows || !never && changed.to_f64() * 100.0 <= limits.stats_changed_pct * live.to_f64() { continue }
+        if live >= limits.stats_rows && (never || changed.to_f64() * 100.0 > limits.stats_changed_pct * live.to_f64()) {
+            measures.push(Measure {
+                genre: .Statistics,
+                identity: "${f[1]}/${f[2]}",
+                title: "Statistiche vecchie: ${f[2]}",
+                rows: live,
+                changed,
+                never_analyzed: never,
+            })
+        }
+        let dead = if f.len() > 7 { parse_count(f[7]) } else { 0 }
+        let total = live + dead
+        if dead >= limits.bloat_rows && total > 0 {
+            let pct = dead.to_f64() * 100.0 / total.to_f64()
+            if pct >= limits.bloat_warn_pct {
+                measures.push(Measure {
+                    genre: .Health,
+                    subkind: "bloat",
+                    identity: "bloat/${f[1]}/${f[2]}",
+                    title: "Bloat tabella: ${f[2]}",
+                    share_pct: .Some(pct),
+                    rows: total,
+                    changed: dead,
+                })
+            }
+        }
+    }
+}
+
+priv fn push_locks(mut measures: Vec<Measure>, locks: [str]) {
+    for line in locks {
+        let f = line.split("\t")
+        let kind = f[1].clone()
+        let count = parse_count(f[2])
+        let max_ms = parse_ms(f[3])
+        if count == 0 { continue }
+        let raw_sql = if f.len() > 4 { f[4].clone() } else { "" }
+        let clean = if raw_sql.len() > 0 { query_title(scrub_sql(raw_sql)) } else { "" }
+        let title = if kind == "idle_tx" {
+            if clean.len() > 0 { "Transazione aperta (idle in transaction): ${shorten(clean, 240)}" } else { "Transazioni idle in transaction" }
+        } else {
+            if clean.len() > 0 { "Lock bloccante: ${shorten(clean, 240)}" } else { "Sessioni bloccate in attesa di lock" }
+        }
         measures.push(Measure {
-            genre: .Statistics,
-            identity: "${f[1]}/${f[2]}",
-            title: "Statistiche vecchie: ${f[2]}",
-            rows: live,
-            changed,
-            never_analyzed: never,
+            genre: .Locks,
+            subkind: kind.clone(),
+            identity: "pg_${kind}",
+            title,
+            calls: .Some(count),
+            max_ms: .Some(max_ms),
+            mean_ms: .Some(max_ms),
+            total_s: .Some(max_ms * count.to_f64() / 1000.0),
+        })
+    }
+}
+
+priv fn push_health(mut measures: Vec<Measure>, health: [str], replicas: [str], limits: Thresholds) {
+    for line in health {
+        let f = line.split("\t")
+        let db = name_pattern(f[1])
+        let hit = parse_count(f[2])
+        let read = parse_count(f[3])
+        let xid = parse_count(f[4])
+        let total = hit + read
+        if read >= limits.cache_min_reads && total > 0 {
+            let pct = hit.to_f64() * 100.0 / total.to_f64()
+            if pct < limits.cache_warn_pct {
+                measures.push(Measure {
+                    genre: .Health,
+                    subkind: "cache",
+                    identity: "cache/${db}",
+                    title: "Cache hit basso: ${db}",
+                    share_pct: .Some(pct),
+                    rows: read,
+                })
+            }
+        }
+        let age_m = xid / 1_000_000
+        if age_m >= limits.xid_warn_m {
+            measures.push(Measure {
+                genre: .Health,
+                subkind: "xid",
+                identity: "xid/${db}",
+                title: "XID wraparound: ${db}",
+                size_mb: age_m,
+                share_pct: .Some(age_m.to_f64() * 100.0 / 2000.0),
+            })
+        }
+    }
+    for line in replicas {
+        let f = line.split("\t")
+        let app = name_pattern(f[1])
+        let lag = parse_ms(f[2])
+        if lag >= limits.repl_warn_ms {
+            measures.push(Measure {
+                genre: .Health,
+                subkind: "replication",
+                identity: "repl/${app}",
+                title: "Ritardo replica: ${app}",
+                max_ms: .Some(lag),
+                mean_ms: .Some(lag),
+            })
+        }
+    }
+}
+
+priv fn push_unused_indexes(mut measures: Vec<Measure>, indexes: [str], limits: Thresholds) {
+    for line in indexes {
+        let f = line.split("\t")
+        let size_mb = parse_count(f[4])
+        let rows = parse_count(f[5])
+        if size_mb < limits.unused_index_mb { continue }
+        measures.push(Measure {
+            genre: .Indexes,
+            subkind: "unused_index",
+            identity: "idx/${f[1]}/${f[2]}/${f[3]}",
+            title: "Indice mai usato: ${f[2]} (${f[3]})",
+            size_mb,
+            rows,
+            calls: .Some(size_mb),
         })
     }
 }

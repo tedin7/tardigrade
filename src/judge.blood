@@ -33,6 +33,29 @@ pub struct Thresholds {
     connections_crit_pct: f64 = 85.0
     stats_rows: u64 = 50_000
     stats_changed_pct: f64 = 20.0
+    /// Blocking lock chains and long idle-in-transaction sessions (PostgreSQL).
+    lock_warn_ms: f64 = 5000.0
+    lock_crit_ms: f64 = 30000.0
+    lock_crit_blocked: u64 = 3
+    idle_tx_warn_ms: f64 = 60000.0
+    idle_tx_crit_ms: f64 = 300000.0
+    /// Dead-tuple table bloat (PostgreSQL).
+    bloat_rows: u64 = 50_000
+    bloat_warn_pct: f64 = 25.0
+    bloat_crit_pct: f64 = 50.0
+    /// Transaction ID wraparound age in millions (PostgreSQL).
+    xid_warn_m: u64 = 500
+    xid_crit_m: u64 = 1000
+    /// Buffer cache hit ratio drop (PostgreSQL).
+    cache_min_reads: u64 = 10_000
+    cache_warn_pct: f64 = 95.0
+    cache_crit_pct: f64 = 85.0
+    /// Replication replay lag (PostgreSQL).
+    repl_warn_ms: f64 = 30000.0
+    repl_crit_ms: f64 = 120000.0
+    /// Unused non-unique/non-PK indexes (requires cluster uptime >= unused_index_uptime_s).
+    unused_index_mb: u64 = 16
+    unused_index_uptime_s: u64 = 86400
 }
 
 @derive(Copy, std.Eq)
@@ -63,6 +86,9 @@ pub fn judge(m: Measure, ratio: Option<f64>, t: Thresholds) -> Verdict {
         } else {
             "${percent(m.changed, m.rows)}% di ${grouped(m.rows)} righe cambiate dall'ultima analisi"
         }),
+        .Locks => judge_locks(m, t),
+        .Indexes => (State.Warning, "indice mai usato (${m.size_mb} MB) su tabella da ${grouped(m.rows)} righe"),
+        .Health => judge_health(m, t),
     }
     let advice: Option<str> = if state == .Ok { .None } else { .Some(advice_for(m)) }
     Verdict { state, reason, advice }
@@ -126,6 +152,53 @@ priv fn judge_connections(m: Measure, t: Thresholds) -> (State, str) {
     (.Ok, text)
 }
 
+priv fn judge_locks(m: Measure, t: Thresholds) -> (State, str) {
+    let wait_ms = m.max_ms ?? m.mean_ms ?? 0.0
+    let count = m.calls ?? 1
+    if m.subkind == "idle_tx" {
+        let text = "${count} sessioni idle in transaction, max ${duration_text(wait_ms)}"
+        if wait_ms >= t.idle_tx_crit_ms { return (.Critical, text) }
+        if wait_ms >= t.idle_tx_warn_ms { return (.Warning, text) }
+        return (.Ok, text)
+    }
+    let text = "${count} sessioni bloccate in attesa di lock, max ${duration_text(wait_ms)}"
+    if count >= t.lock_crit_blocked || wait_ms >= t.lock_crit_ms { return (.Critical, text) }
+    if wait_ms >= t.lock_warn_ms { return (.Warning, text) }
+    (.Ok, text)
+}
+
+priv fn judge_health(m: Measure, t: Thresholds) -> (State, str) {
+    if m.subkind == "bloat" {
+        let pct = m.share_pct ?? 0.0
+        let text = "${decimal(pct)}% tuple morte (${grouped(m.changed)} su ${grouped(m.rows)} righe)"
+        if pct >= t.bloat_crit_pct { return (.Critical, text) }
+        if pct >= t.bloat_warn_pct { return (.Warning, text) }
+        return (.Ok, text)
+    }
+    if m.subkind == "xid" {
+        let age_m = m.size_mb
+        let text = "età XID ${age_m}M transazioni (limite wraparound 2000M)"
+        if age_m >= t.xid_crit_m { return (.Critical, text) }
+        if age_m >= t.xid_warn_m { return (.Warning, text) }
+        return (.Ok, text)
+    }
+    if m.subkind == "cache" {
+        let hit = m.share_pct ?? 100.0
+        let text = "cache hit ${decimal(hit)}% su ${grouped(m.rows)} letture da disco"
+        if hit < t.cache_crit_pct { return (.Critical, text) }
+        if hit < t.cache_warn_pct { return (.Warning, text) }
+        return (.Ok, text)
+    }
+    if m.subkind == "replication" {
+        let lag = m.max_ms ?? 0.0
+        let text = "ritardo replica ${duration_text(lag)}"
+        if lag >= t.repl_crit_ms { return (.Critical, text) }
+        if lag >= t.repl_warn_ms { return (.Warning, text) }
+        return (.Ok, text)
+    }
+    (.Ok, "nella norma")
+}
+
 priv fn advice_for(m: Measure) -> str {
     match m.genre {
         .Query => if m.command {
@@ -138,6 +211,21 @@ priv fn advice_for(m: Measure) -> str {
         .Endpoint => "guardare cosa fa la pagina sul server: query e chiamate esterne",
         .Connections => "cercare connessioni lasciate aperte o alzare il massimo",
         .Statistics => "eseguire ANALYZE sulla tabella",
+        .Locks => if m.subkind == "idle_tx" {
+            "chiudere le transazioni aperte senza commit e impostare idle_in_transaction_session_timeout"
+        } else {
+            "controllare la transazione bloccante e accorciare la durata dei lock"
+        },
+        .Indexes => "verificare se l'indice serve ancora; se inutilizzato rimuoverlo con DROP INDEX CONCURRENTLY",
+        .Health => if m.subkind == "bloat" {
+            "eseguire VACUUM (o controllare autovacuum) sulla tabella gonfia"
+        } else if m.subkind == "xid" {
+            "eseguire VACUUM FREEZE urgente per evitare il blocco XID wraparound"
+        } else if m.subkind == "cache" {
+            "controllare shared_buffers o query che fanno scansioni sequenziali su tabelle grandi"
+        } else {
+            "verificare rete, disco e WAL sulla replica"
+        },
     }
 }
 

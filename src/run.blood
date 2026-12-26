@@ -84,19 +84,24 @@ pub fn take_lock(dir: str) -> Option<std.perf.EpochLock> needs { std.sys.Fs, std
     }
 }
 
-/// One run, unless another is going: then nothing is read and nothing written.
-pub fn run(config: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+/// One run with optional extra export files (Prometheus `.prom` and standalone HTML) and stdout format.
+pub fn run_with_exports(config: Config, format: str, prom_out: str, html_out: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     let taken = try { take_lock("${config.state}.lock")? } catch { e => fail Problem { text: "lock: ${e}" } }
     let .Some(held) = taken else {
         std.sys.Stdio.eprintln("tardigrade: another run is still going, nothing to do")
         return
     }
-    let done = try run_locked(config)
+    let done = try run_locked_ext(config, format, prom_out, html_out)
     std.perf.EpochLock.release_quiet(move held)
     done?
 }
 
-priv fn run_locked(config: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+/// One run, unless another is going: then nothing is read and nothing written.
+pub fn run(config: Config) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    run_with_exports(config, "", "", "")?
+}
+
+priv fn run_locked_ext(config: Config, format: str, prom_out: str, html_out: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
     let started = std.sys.Clock.now()
     let now = epoch_now()
     let memory = load_memory(config.state)
@@ -110,6 +115,21 @@ priv fn run_locked(config: Config) needs { std.sys.Fs, std.sys.Process, std.sys.
     let elapsed = (std.sys.Clock.now() - started) / 1_000_000
     let (report, next) = assemble(config, answers, move memory, now, elapsed)
     try { save(config, report, next)? } catch { e => fail Problem { text: "writing: ${e}" } }
+    if prom_out.len() > 0 {
+        try { write_atomic(prom_out, render_prom(report), 0o644)? } catch { e => fail Problem { text: "writing prom: ${e}" } }
+    }
+    if html_out.len() > 0 {
+        try { write_atomic(html_out, render_html(report), 0o644)? } catch { e => fail Problem { text: "writing html: ${e}" } }
+    }
+    if format == "markdown" {
+        try { std.sys.Stdio.write_out(render_markdown(report))? } catch { e => fail Problem { text: "writing stdout: ${e}" } }
+    } else if format == "prom" {
+        try { std.sys.Stdio.write_out(render_prom(report))? } catch { e => fail Problem { text: "writing stdout: ${e}" } }
+    } else if format == "html" {
+        try { std.sys.Stdio.write_out(render_html(report))? } catch { e => fail Problem { text: "writing stdout: ${e}" } }
+    } else if format == "json" {
+        try { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? } catch { e => fail Problem { text: "writing stdout: ${e}" } }
+    }
     std.sys.Stdio.eprintln(summary(report))
 }
 

@@ -10,11 +10,18 @@ This is an independent project, not part of Blood. It was written with AI assist
 
 | Source (`kind`) | How | What you get |
 |---|---|---|
-| `postgres` | `pg_stat_statements` differences between two runs, `pg_stat_activity`, `pg_stat_user_tables` | slow queries, connections near the maximum, stale statistics |
-| `clickhouse` | `system.query_log` of the window | slow queries |
-| `mongo` | "Slow query" lines of `docker logs` | shapes of slow operations |
+| `postgres` | `pg_stat_statements` deltas, `pg_stat_activity`, `pg_blocking_pids`, `pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_stat_database`, `pg_stat_replication` | slow queries, connection pressure, live blocking locks & idle-in-tx sessions, stale statistics, dead-tuple bloat, XID wraparound age, unused indexes (`>= 16 MB` after 24h uptime), low buffer cache hit ratio, replication lag |
+| `mysql` | `performance_schema.events_statements_summary_by_digest`, `Threads_connected` | slow query deltas and connection pressure (MySQL / MariaDB) |
+| `clickhouse` | `system.query_log` of the window | slow queries with exact p95 and max |
+| `mongo` | "Slow query" lines of `docker logs` | shapes of slow operations (field names only, never values) + optional connections |
 | `redis` | `SLOWLOG GET` | slow commands, with key patterns |
-| `pagine` | access logs that record a request time (text with `rt=`, `duration=` or `urt=`, or JSON with `request_time`) | p95, mean and worst per route |
+| `pagine` | access logs that record a request time (text with `rt=`, `duration=` or `urt=`, or JSON with `request_time`) | p95, mean and worst per route with automatic PII/token redaction + `copytruncate` rotation safety |
+
+### Cross-Layer Correlation & Portable Outputs (v0.2.0)
+
+- **Zero-eBPF Cross-Layer Correlation (`correlazioni`):** When a site has both a slow HTTP endpoint (`pagine`) and a simultaneous warning/critical DB query, lock, or connection pressure in the same 10-minute window, `tardigrade` automatically correlates them without eBPF, agents, or a central TSDB.
+- **Portable Exporters (Zero Daemon):** Export directly to JSON (default), Markdown (`--format markdown`), Prometheus textfile collector (`--prom-out FILE` / `--format prom`), or self-contained XSS-safe HTML (`--html-out FILE` / `--format html`).
+- **Built-in Benchmark Mode:** `--bench-logs FILE` and `--bench-sql FILE` for reproducible cross-language comparisons (see `bench/`).
 
 Databases are containers reached with `docker exec`, with the logins the container already has. No password is read, typed or stored: a server that asks for one is left alone and said so in a note. Mongo connections are asked only with `"connections": true`, for a server that answers without a login.
 
@@ -24,8 +31,12 @@ A missing table or extension is checked before it is queried, so a run does not 
 
 ```sh
 blood build --release tardigrade.main -o tardigrade
-./tardigrade --config config.json                 # writes the files named in the config
-./tardigrade --config config.json --show web-1    # prints the script for web-1 and runs nothing
+./tardigrade --config config.json                                   # writes JSON output + <2 MB state
+./tardigrade --config config.json --prom-out metrics.prom --html-out report.html
+./tardigrade --config config.json --format markdown                 # print Markdown summary to stdout
+./tardigrade --config config.json --show web-1                      # prints the script for web-1 and runs nothing
+./tardigrade --bench-logs nginx_1m.log                              # benchmark Nginx log parser + PII redaction
+./tardigrade --bench-sql sql_200k.log                               # benchmark SQL scrubber + BLAKE3 fingerprinting
 ```
 
 See `config.example.json`. `ssh` is an alias of your ssh config (default: the host `name`), or `local`. Exit status: 0 done (even if some source was not read, or another run is still going), 1 a file could not be read or written, 2 bad arguments.
@@ -88,3 +99,41 @@ A log that is copied aside and emptied (`copytruncate`) is finished from its `.1
 - At most 60,000 log lines per source and run; a note says when part of a window was left out.
 - A query that was not among the kept counters is measured from the run after it enters them.
 - A host that does not answer in 25 s is marked not read.
+
+## Benchmarks (`bench/`)
+
+Parity-verified 3× warm median on Linux x86_64 AVX2 (see [`bench/README.md`](bench/README.md)):
+
+### 200,000 SQL Queries + 2,000 Adversarial 8–16 KB Literals (46.8 MiB, 100% Parity)
+
+| Engine | Queries/s | Parse (ms) | Peak RSS | vs `tardigrade` |
+|---|---:|---:|---:|---:|
+| **Blood (`tardigrade` v0.2.0)** | **330,961** | **604.3** | **49.1 MiB** | **1.0× (#1)** |
+| Go 1.24 (RE2 `regexp`) | 215,111 | 929.8 | 90.3 MiB | 1.5× slower |
+| Rust 1.90 (`regex` DFA) | 180,880 | 1,105.7 | 48.9 MiB | 1.8× slower |
+| C (`gcc -O3 -march=native`) | 174,085 | 1,148.9 | 48.3 MiB | 1.9× slower |
+| Perl 5.40 (`pgBadger`-style) | 3,396 | 58,889.1 | 55.3 MiB | **97.4× slower** |
+| Python 3.14 (`re`) | 3,142 | 63,661.0 | 118.1 MiB | **105.3× slower** |
+
+### 1,000,000 Nginx Combined-with-`rt=` Lines + PII Redaction + Exact p95 (196.9 MiB, 100% Parity)
+
+| Engine | Lines/s | Parse (ms) | Peak RSS | vs `tardigrade` |
+|---|---:|---:|---:|---:|
+| C (`gcc -O3 -march=native`) | 273,810 | 3,652.2 | 204.1 MiB | 1.6× faster |
+| **Blood (`tardigrade` v0.2.0)** | **170,091** | **5,879.2** | **207.4 MiB** | **1.0× (#2, beats Rust)** |
+| Rust 1.90 (`regex` DFA) | 169,827 | 5,888.4 | 208.6 MiB | 1.0× |
+| Perl 5.40 (`pgBadger`-style) | 19,448 | 51,420.2 | 229.1 MiB | **8.7× slower** |
+| Python 3.14 (`re`) | 16,224 | 61,638.3 | 472.4 MiB | **10.5× slower** |
+| Go 1.24 (RE2 `regexp`) | 11,308 | 88,432.6 | 397.1 MiB | **15.0× slower** |
+
+### Real-World Fleet Footprint vs Incumbents
+
+| Tool | Target-Host Resident RAM | Binary / Install Footprint | Target-Host Agent Needed? | On-Host PII Redaction | Multi-DB + HTTP p95 Correlation |
+|---|---|---|---|---|---|
+| **`tardigrade` v0.2.0** | **0 MB** *(15.8 MiB ephemeral on scanner)* | **1.4 MB binary + 563 KB state** | **No (read-only SSH)** | **Yes (before wire)** | **Yes (zero TSDB / zero eBPF)** |
+| Datadog Agent + DBM | ~130+ MB RSS | 830–880 MB install | Yes (`root` daemon + DB user) | Optional module | Paid SaaS ($70+/host/mo) |
+| Grafana Alloy + exporters | ~218–420 MB RSS | 421 MB binary | Yes (daemon + DSNs) | Manual relabeling | Needs Prometheus + Loki + Tempo |
+| Netdata | 100–200 MB RAM | ~4 GiB default dbengine | Yes (daemon on :19999) | No | Partial |
+| Percona PMM v3 | 100–200 MB / DB | 100 MB + 1 GB cache + 8 GB server | Yes (`pmm-client` + TLS) | Query scrub only | DB only (no Nginx p95) |
+| Coroot | 100–300 MB node-agent | Privileged eBPF + Prometheus + CH | Yes (`--privileged --pid host`) | Partial | Yes (requires eBPF + ClickHouse) |
+| Beszel | ~18–118 MB PSS | 11 MB binary + Hub | Yes (daemon on :45876) | N/A | No DB query monitoring |

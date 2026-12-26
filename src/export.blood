@@ -1,0 +1,122 @@
+//! Portable outputs: Markdown summary, Prometheus textfile exposition, and self-contained HTML report.
+namespace tardigrade
+
+/// Escapes special characters for Prometheus label values.
+priv fn prom_esc(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")
+}
+
+/// Escapes HTML special characters so untrusted query/path text can never inject markup.
+pub fn html_esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
+}
+
+/// Prometheus textfile collector exposition (zero daemon required).
+pub fn render_prom(report: Report) -> str {
+    let out = "# HELP tardigrade_scan_duration_ms Total fleet scan wall-clock time in milliseconds\n"
+    out.push("# TYPE tardigrade_scan_duration_ms gauge\n")
+    out.push("tardigrade_scan_duration_ms ${report.durata_ms}\n")
+    out.push("# HELP tardigrade_source_up 1 when the read-only source probe succeeded, 0 otherwise\n")
+    out.push("# TYPE tardigrade_source_up gauge\n")
+    for f in report.fonti {
+        let up: u64 = if f.ok { 1 } else { 0 }
+        out.push("tardigrade_source_up{source=\"${prom_esc(f.id)}\",host=\"${prom_esc(f.macchina)}\",site=\"${prom_esc(f.sito)}\",kind=\"${prom_esc(f.tipo)}\"} ${up}\n")
+    }
+    let crit: u64 = 0
+    let warn: u64 = 0
+    let ok: u64 = 0
+    for v in report.voci {
+        if v.stato == "critico" { crit += 1 } else if v.stato == "attenzione" { warn += 1 } else { ok += 1 }
+    }
+    out.push("# HELP tardigrade_items_total Number of reported items by severity state\n")
+    out.push("# TYPE tardigrade_items_total gauge\n")
+    out.push("tardigrade_items_total{state=\"critico\"} ${crit}\n")
+    out.push("tardigrade_items_total{state=\"attenzione\"} ${warn}\n")
+    out.push("tardigrade_items_total{state=\"ok\"} ${ok}\n")
+    out.push("# HELP tardigrade_correlations_total Cross-layer slow-endpoint to slow-DB correlations\n")
+    out.push("# TYPE tardigrade_correlations_total gauge\n")
+    out.push("tardigrade_correlations_total ${report.correlazioni.len()}\n")
+    out.push("# HELP tardigrade_connections_pct Database connection pool utilization percentage\n")
+    out.push("# TYPE tardigrade_connections_pct gauge\n")
+    for v in report.voci {
+        if v.genere == "connessioni" {
+            if v.quota_pct is .Some(pct) {
+                out.push("tardigrade_connections_pct{source=\"${prom_esc(v.fonte)}\",site=\"${prom_esc(v.sito)}\",kind=\"${prom_esc(v.tipo)}\"} ${pct}\n")
+            }
+        }
+    }
+    out.push("# HELP tardigrade_item_value_ms Primary latency in ms for non-ok items\n")
+    out.push("# TYPE tardigrade_item_value_ms gauge\n")
+    for v in report.voci {
+        if v.stato == "ok" { continue }
+        let val = if v.genere == "endpoint" { v.p95_ms } else { v.media_ms }
+        if val is .Some(ms) {
+            out.push("tardigrade_item_value_ms{id=\"${prom_esc(v.id)}\",site=\"${prom_esc(v.sito)}\",kind=\"${prom_esc(v.tipo)}\",genre=\"${prom_esc(v.genere)}\",state=\"${prom_esc(v.stato)}\"} ${ms}\n")
+        }
+    }
+    out
+}
+
+/// Concise Markdown report for CLI, CI logs, or incident tickets.
+pub fn render_markdown(report: Report) -> str {
+    let unread = report.fonti.count { f => !f.ok }
+    let crit = report.voci.count { v => v.stato == "critico" }
+    let warn = report.voci.count { v => v.stato == "attenzione" }
+    let out = "# tardigrade report — ${report.generato}\n\n"
+    out.push("- **Scan duration:** ${report.durata_ms} ms\n")
+    out.push("- **Sources:** ${report.fonti.len()} total (${unread} failed)\n")
+    out.push("- **Findings:** ${crit} critical, ${warn} warning (${report.voci.len()} total entries)\n")
+    if report.correlazioni.len() > 0 {
+        out.push("- **Cross-layer correlations:** ${report.correlazioni.len()}\n")
+    }
+    out.push("\n")
+    if crit > 0 || warn > 0 {
+        out.push("## Active Issues\n\n| State | Site | Kind | Genre | Summary | Reason |\n|---|---|---|---|---|---|\n")
+        for v in report.voci {
+            if v.stato == "ok" { continue }
+            let title = shorten(v.titolo, 90).replace("|", "/")
+            let reason = v.motivo.replace("|", "/")
+            out.push("| **${v.stato}** | ${v.sito} | ${v.tipo} | ${v.genere} | `${title}` | ${reason} |\n")
+        }
+        out.push("\n")
+    } else {
+        out.push("All monitored sources are within thresholds.\n\n")
+    }
+    if report.correlazioni.len() > 0 {
+        out.push("## Cross-Layer Correlations (Endpoint ↔ DB)\n\n")
+        for c in report.correlazioni {
+            out.push("- **${c.sito}** `${c.endpoint}` → **${c.causa_genere}** (${c.causa_stato}): `${shorten(c.causa_db, 100)}`\n")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Zero-dependency self-contained HTML report (pgBadger-style portability across all engines).
+pub fn render_html(report: Report) -> str {
+    let unread = report.fonti.count { f => !f.ok }
+    let crit = report.voci.count { v => v.stato == "critico" }
+    let warn = report.voci.count { v => v.stato == "attenzione" }
+    let out = "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
+    out.push("<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">")
+    out.push("<title>tardigrade report</title>")
+    out.push("<style>:root{color-scheme:light dark;--bg:#0f1115;--fg:#e8eaed;--card:#181b22;--mut:#9aa0a6;--crit:#ff5c5c;--warn:#f5a623;--ok:#34c759}@media(prefers-color-scheme:light){:root{--bg:#f8f9fa;--fg:#1a1c1e;--card:#fff;--mut:#5f6368;--crit:#c62828;--warn:#b26a00;--ok:#1e7e34}}body{font-family:system-ui,-apple-system,sans-serif;background:var(--bg);color:var(--fg);margin:0;padding:24px;line-height:1.5}main{max-width:1100px;margin:0 auto}h1{margin:0 0 8px}.meta{color:var(--mut);margin-bottom:20px;font-variant-numeric:tabular-nums}.grid{display:grid;gap:12px}.card{background:var(--card);border-radius:10px;padding:14px 16px;border-left:4px solid var(--ok)}.card.critico{border-left-color:var(--crit)}.card.attenzione{border-left-color:var(--warn)}.pill{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.04em}pre{overflow:auto;background:rgba(128,128,128,.12);padding:8px 10px;border-radius:6px;font-size:13px}</style></head><body><main>")
+    out.push("<h1>tardigrade</h1><p class=\"meta\">Generated ${html_esc(report.generato)} · ${report.durata_ms} ms · ${report.fonti.len()} sources (${unread} unread) · ${crit} critical · ${warn} warning</p>")
+    if report.correlazioni.len() > 0 {
+        out.push("<h2>Cross-Layer Correlations</h2><ul>")
+        for c in report.correlazioni {
+            out.push("<li><strong>${html_esc(c.sito)}</strong> <code>${html_esc(c.endpoint)}</code> → ${html_esc(c.causa_genere)} (${html_esc(c.causa_stato)}): <code>${html_esc(c.causa_db)}</code></li>")
+        }
+        out.push("</ul>")
+    }
+    out.push("<div class=\"grid\">")
+    for v in report.voci {
+        if v.stato == "ok" { continue }
+        out.push("<article class=\"card ${html_esc(v.stato)}\"><div class=\"pill\">${html_esc(v.stato)} · ${html_esc(v.sito)} · ${html_esc(v.tipo)}/${html_esc(v.genere)}</div>")
+        out.push("<pre>${html_esc(v.titolo)}</pre><p>${html_esc(v.motivo)}</p>")
+        if v.consiglio is .Some(tip) { out.push("<p class=\"meta\">${html_esc(tip)}</p>") }
+        out.push("</article>")
+    }
+    out.push("</div></main></body></html>\n")
+    out
+}

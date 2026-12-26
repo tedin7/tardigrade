@@ -37,6 +37,7 @@ priv fn read_source(spec: SourceSpec, answer: Answer, index: u64, memory: Source
         if status != 0 { return failed(memory, status_text(status, "psql")) }
         return read_postgres(body, memory, now, spec, config.thresholds)
     }
+    if spec.kind == "mysql" { return read_mysql(body, status, memory, now, spec) }
     if spec.kind == "clickhouse" { return read_clickhouse(body, status, memory, now, spec) }
     if spec.kind == "mongo" {
         if status != 0 { return failed(memory, status_text(status, "mongo")) }
@@ -68,8 +69,42 @@ pub fn assemble(config: Config, answers: [Answer], move memory: Memory, now: i64
     }
     let Book { items: all, .. } = move book
     let kept = remembered(all, now)
-    let report = Report { generato: stamp(now), durata_ms: elapsed_ms, fonti, voci: capped(move voci) }
+    let final_voci = capped(move voci)
+    let correlazioni = correlate_layers(mut final_voci)
+    let report = Report { generato: stamp(now), durata_ms: elapsed_ms, fonti, voci: final_voci, correlazioni }
     (report, Memory { sources, items: kept })
+}
+
+/// Cross-layer correlation without eBPF or a TSDB: when a site has both a slow HTTP endpoint
+/// and a simultaneous warning/critical DB query, lock, or connection pressure, link them directly.
+priv fn correlate_layers(mut voci: Vec<Voce>) -> Vec<Correlazione> {
+    let out: Vec<Correlazione> = []
+    let worst_db: Map<str, u64> = Map.new()
+    for i in 0..voci.len() {
+        let v = voci[i]
+        if v.tipo == "pagine" || v.stato == "ok" { continue }
+        if !worst_db.contains(v.sito.clone()) {
+            worst_db.insert(v.sito.clone(), i)
+        }
+    }
+    for i in 0..voci.len() {
+        if voci[i].tipo != "pagine" || voci[i].stato == "ok" { continue }
+        let site = voci[i].sito.clone()
+        if worst_db.get_cloned(site.clone()) is .Some(db_idx) {
+            let db = voci[db_idx].clone()
+            let hint = "probabile causa DB (${db.tipo}/${db.genere} ${db.stato}): ${shorten(db.titolo, 120)}"
+            voci[i].consiglio = .Some(if voci[i].consiglio is .Some(old) { "${old}; ${hint}" } else { hint })
+            out.push(Correlazione {
+                sito: site,
+                endpoint: voci[i].titolo.clone(),
+                endpoint_ms: voci[i].p95_ms,
+                causa_db: shorten(db.titolo, 160),
+                causa_genere: db.genere.clone(),
+                causa_stato: db.stato.clone(),
+            })
+        }
+    }
+    out
 }
 
 priv fn fonte_of(id: str, host: HostSpec, spec: SourceSpec, reading: Reading, now: i64) -> Fonte {
@@ -152,6 +187,9 @@ priv fn compared(m: Measure) -> Option<f64> {
         .Endpoint => m.p95_ms,
         .Connections => .None,
         .Statistics => .None,
+        .Locks => .None,
+        .Indexes => .None,
+        .Health => .None,
     }
 }
 

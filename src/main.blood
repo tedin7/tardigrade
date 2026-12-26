@@ -1,12 +1,22 @@
 //! `tardigrade --config FILE [--out FILE] [--state FILE]`
 namespace tardigrade
 
-const USAGE: str = "usage: tardigrade --config FILE [--out FILE] [--state FILE] [--show HOST]\n\n--show prints the script that would run on HOST and runs nothing."
+const USAGE: str = "usage: tardigrade --config FILE [--out FILE] [--state FILE] [--format json|markdown|html|prom] [--prom-out FILE] [--html-out FILE] [--show HOST]\n       tardigrade --bench-logs FILE | --bench-sql FILE\n\n--show prints the script that would run on HOST and runs nothing."
 
-struct Args { config: str, out: str = "", state: str = "", show: str = "" }
+struct Args {
+    config: str = ""
+    out: str = ""
+    state: str = ""
+    show: str = ""
+    format: str = ""
+    prom_out: str = ""
+    html_out: str = ""
+    bench_logs: str = ""
+    bench_sql: str = ""
+}
 
 pub fn parse_args(args: [str]) -> Option<Args> {
-    let parsed = Args { config: "" }
+    let parsed = Args {}
     let i: u64 = 0
     while i + 1 < args.len {
         if args[i] == "--config" {
@@ -17,22 +27,42 @@ pub fn parse_args(args: [str]) -> Option<Args> {
             parsed.state = args[i + 1].clone()
         } else if args[i] == "--show" {
             parsed.show = args[i + 1].clone()
+        } else if args[i] == "--format" {
+            let f = args[i + 1].clone()
+            if f != "json" && f != "markdown" && f != "html" && f != "prom" { return .None }
+            parsed.format = f
+        } else if args[i] == "--prom-out" {
+            parsed.prom_out = args[i + 1].clone()
+        } else if args[i] == "--html-out" {
+            parsed.html_out = args[i + 1].clone()
+        } else if args[i] == "--bench-logs" {
+            parsed.bench_logs = args[i + 1].clone()
+        } else if args[i] == "--bench-sql" {
+            parsed.bench_sql = args[i + 1].clone()
         } else {
             return .None
         }
         i += 2
     }
-    if i != args.len || parsed.config.len() == 0 { return .None }
+    if i != args.len { return .None }
+    let has_bench = parsed.bench_logs.len() > 0 || parsed.bench_sql.len() > 0
+    if !has_bench && parsed.config.len() == 0 { return .None }
     .Some(parsed)
 }
 
 priv fn start(args: Args) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Problem } {
+    if args.bench_logs.len() > 0 { return run_bench_logs(args.bench_logs)? }
+    if args.bench_sql.len() > 0 { return run_bench_sql(args.bench_sql)? }
     let text = try { std.sys.Fs.read_text(args.config)? } catch { _ => fail Problem { text: "cannot read ${args.config}" } }
     let config = try { parse_config(text)? } catch { BadConfig { text } => fail Problem { text } }
     if args.out.len() > 0 { config.output = args.out.clone() }
     if args.state.len() > 0 { config.state = args.state.clone() }
     if args.show.len() > 0 { return show(config, args.show)? }
-    run(config)?
+    if args.format.len() == 0 && args.prom_out.len() == 0 && args.html_out.len() == 0 {
+        run(config)?
+    } else {
+        run_with_exports(config, args.format, args.prom_out, args.html_out)?
+    }
 }
 
 /// The exact commands of one host, for whoever wants to read them before they run.
