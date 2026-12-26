@@ -164,7 +164,7 @@ WHERE SCHEMA_NAME IS NOT NULL
 ORDER BY SUM_TIMER_WAIT DESC LIMIT 200;
 "#
 
-const PG_CLUSTER: str = r#"select /* tardigrade */ 'X', count(*) from pg_extension where extname = 'pg_stat_statements';
+const PG_CLUSTER: str = r#"select /* tardigrade */ 'X', (case when exists(select 1 from pg_extension where extname = 'pg_stat_statements') and current_setting('shared_preload_libraries', true) ~ '(^|[,\s])pg_stat_statements($|[,\s])' then 1 else 0 end);
 select /* tardigrade */ 'U', extract(epoch from now() - pg_postmaster_start_time())::bigint;
 select /* tardigrade */ 'C', count(*), current_setting('max_connections') from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid();
 select /* tardigrade */ 'L', 'lock', count(*)::text,
@@ -191,8 +191,8 @@ select /* tardigrade */ 'G', coalesce(nullif(application_name, ''), 'replica'),
   round(coalesce(extract(epoch from replay_lag) * 1000, 0)::numeric, 1)::text
 from pg_stat_replication
 where replay_lag is not null;
--- Without the extension the queries below would only fill the server's log with errors.
-select /* tardigrade */ count(*) > 0 as counted from pg_extension where extname = 'pg_stat_statements' \gset
+-- Without the extension loaded via shared_preload_libraries the queries below would only fill the server's log with errors.
+select /* tardigrade */ (exists(select 1 from pg_extension where extname = 'pg_stat_statements') and current_setting('shared_preload_libraries', true) ~ '(^|[,\s])pg_stat_statements($|[,\s])') as counted \gset
 \if :counted
 select /* tardigrade */ to_regclass('pg_stat_statements_info') is not null as dated \gset
 \if :dated
