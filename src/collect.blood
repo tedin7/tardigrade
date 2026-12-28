@@ -15,6 +15,8 @@ pub struct SourceMemory {
     counted: bool = false
     /// Not every query is in `counters`: one that is missing may be old.
     partial: bool = false
+    /// Cached cleaned SQL texts (`queryid\ttext` or `-` for ignored), avoiding pg_stat_statements(true) every run (T-1020524).
+    query_texts: str = ""
     inode: str = ""
     offset: u64 = 0
     /// Places of a site whose words are names.
@@ -36,7 +38,7 @@ const HEADER: str = r#"S() { printf '\036S %s\n' "$1"; }
 E() { printf '\036E %s %s\n' "$1" "$2"; }
 up() { [ "$(timeout 5 docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || exit 90; }
 PSQL='U="${POSTGRES_USER:-postgres}"; D="${1:-${POSTGRES_DB:-$U}}"; PGOPTIONS="-c statement_timeout=5000 -c default_transaction_read_only=on" exec psql -X -q -At -v ON_ERROR_STOP=1 -F "$(printf "\t")" -U "$U" -d "$D"'
-pg() { timeout 8 docker exec -i "$1" sh -c "$PSQL" sh "$2"; }
+pg() { timeout 20 docker exec -i "$1" sh -c "$PSQL" sh "$2"; }
 "#
 
 /// The script for `host`. Source `i` writes between the marks `S i` and `E i <exit status>`.
@@ -72,7 +74,7 @@ pub fn memory_of(memories: [SourceMemory], id: str) -> SourceMemory {
 priv fn push_source(mut script: str, source: SourceSpec, memory: SourceMemory, now: i64, limits: Thresholds) {
     let box = source.container.clone()
     if source.kind == "postgres" {
-        push_postgres(mut script, box, limits)
+        push_postgres(mut script, box, memory, limits)
     } else if source.kind == "mysql" {
         push_mysql(mut script, box)
     } else if source.kind == "clickhouse" {
@@ -112,9 +114,54 @@ priv fn digits_only(text: str) -> str {
     text.clone()
 }
 
-priv fn push_postgres(mut script: str, box: str, limits: Thresholds) {
+priv fn is_signed_int(text: str) -> bool {
+    let bytes: [u8] = text
+    if bytes.len() == 0 { return false }
+    let start: u64 = if bytes[0] == '-' { 1 } else { 0 }
+    if start >= bytes.len() { return false }
+    for i in start..bytes.len() {
+        if !is_digit(bytes[i]) { return false }
+    }
+    true
+}
+
+priv fn known_queryids_sql(query_texts: str) -> str {
+    let ids: Vec<str> = []
+    for line in query_texts.split("\n") {
+        if ids.len() >= 500 { break }
+        let f = line.split("\t")
+        if f.len() >= 2 && is_signed_int(f[0]) {
+            ids.push(f[0].clone())
+        }
+    }
+    if ids.len() == 0 { return "ARRAY[]::bigint[]" }
+    let joined = std.text.join(ids, ",")
+    "ARRAY[${joined}]::bigint[]"
+}
+
+priv fn push_postgres(mut script: str, box: str, memory: SourceMemory, limits: Thresholds) {
+    let known = if memory.counted { known_queryids_sql(memory.query_texts) } else { "ARRAY[]::bigint[]" }
     script.push("pg ${box} \"\" <<'SQL' || exit $?\n")
-    script.push(PG_CLUSTER)
+    script.push(PG_CLUSTER_HEAD)
+    script.push("select /* tardigrade */ exists (\n")
+    script.push("  with d as (select queryid, sum(calls) as calls, sum(total_exec_time) as total from pg_stat_statements(false) where queryid is not null group by queryid),\n")
+    script.push("  top as ((select queryid from d order by total desc limit 200) union (select queryid from d order by total / greatest(calls, 1) desc limit 100))\n")
+    script.push("  select 1 from top where not (queryid = any(${known}))\n")
+    script.push(") as need_text \\gset\n")
+    script.push("\\if :need_text\n")
+    script.push("set statement_timeout = '15000';\n")
+    script.push("with d as (select /* tardigrade */ queryid, sum(calls) as calls, sum(total_exec_time) as total from pg_stat_statements(false) where queryid is not null group by queryid),\n")
+    script.push("top as ((select queryid from d order by total desc limit 200) union (select queryid from d order by total / greatest(calls, 1) desc limit 100)),\n")
+    script.push("missing as materialized (select queryid from top where not (queryid = any(${known}))),\n")
+    script.push("raw as (select s.queryid, max(left(s.query, 4500)) as long from pg_stat_statements(true) s join missing m on m.queryid = s.queryid group by s.queryid),\n")
+    script.push("cleaned as (select queryid, btrim(regexp_replace(left(long, 1200), '/\\*([^*]|\\*+[^*/])*\\*+/|--[^\\n\\r]*', ' ', 'g'), E' \\t\\n\\r(') as body, long from raw)\n")
+    script.push("select /* tardigrade */ 'T', queryid::text,\n")
+    script.push("  case when left(long, 1200) like '%tardigrade%' or body !~* '^(select|insert|update|delete|with|merge)\\M' or body ~* '(pg_stat_|pg_catalog|information_schema|pg_backend_pid|pg_database_size)' then '-'\n")
+    script.push("  else left(regexp_replace(btrim(regexp_replace(long, '/\\*([^*]|\\*+[^*/])*\\*+/|--[^\\n\\r]*', ' ', 'g'), E' \\t\\n\\r('), '[\\t\\n\\r]+', ' ', 'g'), 4000) end\n")
+    script.push("from cleaned;\n")
+    script.push("reset statement_timeout;\n")
+    script.push("\\endif\n")
+    script.push("\\endif\n")
     script.push("SQL\n")
     script.push("dbs=$(echo \"select datname from pg_database where not datistemplate and datallowconn and datname <> 'postgres' order by 1;\" | pg ${box} postgres) || exit $?\n")
     // A database whose statistics fail is counted, the counters above are whole either way.
@@ -164,7 +211,7 @@ WHERE SCHEMA_NAME IS NOT NULL
 ORDER BY SUM_TIMER_WAIT DESC LIMIT 200;
 "#
 
-const PG_CLUSTER: str = r#"select /* tardigrade */ 'X', (case when exists(select 1 from pg_extension where extname = 'pg_stat_statements') and current_setting('shared_preload_libraries', true) ~ '(^|[,\s])pg_stat_statements($|[,\s])' then 1 else 0 end);
+const PG_CLUSTER_HEAD: str = r#"select /* tardigrade */ 'X', (case when exists(select 1 from pg_extension where extname = 'pg_stat_statements') and current_setting('shared_preload_libraries', true) ~ '(^|[,\s])pg_stat_statements($|[,\s])' then 1 else 0 end);
 select /* tardigrade */ 'U', extract(epoch from now() - pg_postmaster_start_time())::bigint;
 select /* tardigrade */ 'C', count(*), current_setting('max_connections') from pg_stat_activity where backend_type = 'client backend' and pid <> pg_backend_pid();
 select /* tardigrade */ 'L', 'lock', count(*)::text,
@@ -183,6 +230,9 @@ where backend_type = 'client backend' and pid <> pg_backend_pid()
   and state like 'idle in transaction%'
   and xact_start is not null
   and now() - xact_start >= interval '60 seconds'
+  -- A snapshot exporter (parallel dump, consistent backup) has to stay idle in transaction while others read
+  -- its snapshot: it counts only when it is older than any backup, which means it was left open.
+  and (query !~* '^\s*select\s+pg_export_snapshot\s*\(\s*\)\s*;?\s*$' or now() - xact_start >= interval '3 hours')
 having count(*) > 0;
 select /* tardigrade */ 'H', d.datname, coalesce(s.blks_hit, 0)::text, coalesce(s.blks_read, 0)::text, age(d.datfrozenxid)::text
 from pg_database d left join pg_stat_database s on s.datid = d.oid
@@ -201,25 +251,15 @@ select /* tardigrade */ 'R', extract(epoch from stats_reset)::bigint from pg_sta
 -- No date of the last reset before PostgreSQL 14: the last start is the closest thing to one.
 select /* tardigrade */ 'R', extract(epoch from pg_postmaster_start_time())::bigint;
 \endif
-with q as materialized (
-  select /* tardigrade */ queryid, calls, total_exec_time,
-    btrim(regexp_replace(left(query, 1200), '/\*([^*]|\*+[^*/])*\*+/|--[^\n\r]*', ' ', 'g'), E' \t\n\r(') as body,
-    left(query, 4500) as long
-  from pg_stat_statements where queryid is not null and left(query, 1200) not like '%tardigrade%'),
-d as materialized (
-  select queryid, sum(calls) as calls, sum(total_exec_time) as total, max(body) as body, max(long) as long from q
-  where body ~* '^(select|insert|update|delete|with|merge)\M'
-    and body !~* '(pg_stat_|pg_catalog|information_schema|pg_backend_pid|pg_database_size)'
-  group by queryid),
-top as (
-  (select queryid from d order by total desc limit 200)
-  union (select queryid from d order by total / greatest(calls, 1) desc limit 100))
-select /* tardigrade */ 'K', null::text, null::text, null::text, null::text
+with d as (
+  select /* tardigrade */ queryid, sum(calls) as calls, sum(total_exec_time) as total
+  from pg_stat_statements(false)
+  where queryid is not null
+  group by queryid)
+select /* tardigrade */ 'K', null::text, null::text, null::text
 union all (
-  select 'Q', d.queryid::text, d.calls::text, round(d.total::numeric, 1)::text,
-    case when top.queryid is not null then left(regexp_replace(btrim(regexp_replace(d.long, '/\*([^*]|\*+[^*/])*\*+/|--[^\n\r]*', ' ', 'g'), E' \t\n\r('), '[\t\n\r]+', ' ', 'g'), 4000) end
-  from d left join top using (queryid) order by d.total desc limit 10000);
-\endif
+  select 'Q', d.queryid::text, d.calls::text, round(d.total::numeric, 1)::text
+  from d order by d.total desc limit 10000);
 "#
 
 const CLICKHOUSE_HEAD: str = r#"SELECT /* tardigrade */ normalized_query_hash, count(), sum(query_duration_ms), quantile(0.95)(query_duration_ms), max(query_duration_ms),

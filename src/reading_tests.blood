@@ -77,3 +77,19 @@ test "a table is never analyzed only when the planner knows nothing about it" {
     assert got.any({ one => one.starts_with("Statistiche vecchie: public.raw | mai analizzata: 60.000 righe") })
     assert got.any({ one => one.starts_with("Statistiche vecchie: public.stale") && !one.contains("mai") })
 }
+
+test "cached_query_texts_t1020524" {
+    let spec = SourceSpec { kind: "postgres", site: "pl", container: "pg" }
+    let limits = Thresholds {}
+    let first = "X\t1\nR\t100\nK\nQ\t42\t10\t500.0\nQ\t99\t5\t100.0\nT\t42\tselect ? from runs\nT\t99\t-\n"
+    let r1 = read_postgres(first, SourceMemory { id: "h/pg" }, 1000, spec, limits)
+    assert(r1.memory.counted)
+    assert(r1.memory.query_texts.contains("42\tselect ? from runs"))
+    assert(r1.memory.query_texts.contains("99\t-"))
+    // Second run has NO T rows (pg_stat_statements(false) only) and reuses cached text + skips ignored queryid 99.
+    let second = "X\t1\nR\t100\nK\nQ\t42\t20\t1500.0\nQ\t99\t15\t900.0\n"
+    let r2 = read_postgres(second, r1.memory, 1600, spec, limits)
+    assert(r2.measures.len() == 1)
+    assert(r2.measures[0].title.contains("select"))
+    assert(r2.measures[0].calls == .Some(10))
+}

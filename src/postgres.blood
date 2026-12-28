@@ -11,8 +11,10 @@ struct PgRows {
     uptime_s: u64 = 0
     used: Option<u64> = .None
     most: u64 = 0
-    /// `queryid, calls, total_ms, text` of each query.
+    /// `queryid, calls, total_ms, [text]` of each query.
     queries: Vec<str> = []
+    /// `T\tqueryid\ttext_or_dash` rows returned when new top queryids needed text lookup (T-1020524).
+    texts: Vec<str> = []
     tables: Vec<str> = []
     locks: Vec<str> = []
     health: Vec<str> = []
@@ -37,9 +39,11 @@ pub fn read_postgres(body: str, memory: SourceMemory, now: i64, spec: SourceSpec
         let comparable = memory.counted && age <= WINDOW_MAX
         let reset = memory.reset != rows.reset
         next.reset = rows.reset
-        let (counters, partial) = counter_text(rows.queries)
+        let cached_texts = merge_query_texts(if reset { "" } else { memory.query_texts }, rows.texts, rows.queries)
+        let (counters, partial) = counter_text(rows.queries, cached_texts)
         next.counters = counters
         next.partial = partial
+        next.query_texts = serialize_query_texts(cached_texts, rows.queries)
         next.counted = true
         if !comparable {
             reading.note = .Some(if memory.counted {
@@ -51,12 +55,13 @@ pub fn read_postgres(body: str, memory: SourceMemory, now: i64, spec: SourceSpec
             reading.note = .Some("contatori azzerati: finestra saltata")
         } else {
             reading.window_s = .Some(age.to_u64())
-            reading.measures = query_measures(move window_sums(rows.queries, previous, memory.partial), spec.ignore)
+            reading.measures = query_measures(move window_sums(rows.queries, previous, memory.partial, cached_texts), spec.ignore)
         }
     } else {
         reading.note = .Some("senza pg_stat_statements")
         next.counted = false
         next.counters = ""
+        next.query_texts = ""
     }
     if rows.unread_databases > 0 {
         let lost = "statistiche non lette in ${rows.unread_databases} database"
@@ -80,6 +85,8 @@ priv fn pg_rows(body: str) -> PgRows {
         if f.len() < 1 { continue }
         if f[0] == "Q" && f.len() >= 4 {
             rows.queries.push(line.clone())
+        } else if f[0] == "T" && f.len() >= 3 {
+            rows.texts.push(line.clone())
         } else if f[0] == "S" && f.len() >= 5 {
             rows.tables.push(line.clone())
         } else if f[0] == "L" && f.len() >= 4 {
@@ -108,13 +115,56 @@ priv fn pg_rows(body: str) -> PgRows {
     rows
 }
 
+/// Maximum cached query texts kept in memory between runs.
+const TEXTS_MAX: u64 = 500
+
+priv fn merge_query_texts(saved: str, fresh: [str], queries: [str]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in saved.split("\n") {
+        let f = line.split("\t")
+        if f.len() >= 2 && f[0].len() > 0 && f[1].len() > 0 {
+            out.insert(f[0].clone(), f[1].clone())
+        }
+    }
+    for line in fresh {
+        let f = line.split("\t")
+        if f.len() >= 3 && f[1].len() > 0 && f[2].len() > 0 {
+            let val = if f[2] == "-" { "-" } else { scrub_sql(f[2]) }
+            out.insert(f[1].clone(), move val)
+        }
+    }
+    for line in queries {
+        let f = line.split("\t")
+        if f.len() > 4 && f[4].len() > 0 {
+            out.insert(f[1].clone(), scrub_sql(f[4]))
+        }
+    }
+    out
+}
+
+priv fn serialize_query_texts(texts: Map<str, str>, queries: [str]) -> str {
+    let out = ""
+    let kept: u64 = 0
+    for line in queries {
+        if kept >= TEXTS_MAX { break }
+        let f = line.split("\t")
+        if f.len() < 2 { continue }
+        if texts.get_view(f[1].clone()) is .Some(val) {
+            out.push("${f[1]}\t${val}\n")
+            kept += 1
+        }
+    }
+    out
+}
+
 /// The counters to keep, and whether some query was left out.
-priv fn counter_text(queries: [str]) -> (str, bool) {
+priv fn counter_text(queries: [str], texts: Map<str, str>) -> (str, bool) {
     let out = ""
     let left = false
     for i in 0..queries.len {
         let f = queries[i].split("\t")
-        if i < COUNTERS_MAX || f.len() > 4 && f[4].len() > 0 {
+        let has_text = (f.len() > 4 && f[4].len() > 0) || texts.contains(f[1].clone())
+        if i < COUNTERS_MAX || has_text {
             out.push("${f[1]} ${f[2]} ${f[3]}\n")
         } else {
             left = true
@@ -134,7 +184,7 @@ priv fn counters_of(text: str) -> Map<str, Counter> {
 
 /// What each query did since the previous counters. A counter that went down was reset: skipped.
 /// A query absent before did all of its calls in the window, unless the list before was `partial`.
-priv fn window_sums(queries: [str], previous: Map<str, Counter>, partial: bool) -> Sums {
+priv fn window_sums(queries: [str], previous: Map<str, Counter>, partial: bool, texts: Map<str, str>) -> Sums {
     let sums = Sums.new()
     for line in queries {
         let f = line.split("\t")
@@ -145,9 +195,12 @@ priv fn window_sums(queries: [str], previous: Map<str, Counter>, partial: bool) 
         // Totals are printed with one decimal: a hair below zero is rounding.
         let spent = parse_ms(f[3]) - before.total_ms
         if calls <= before.calls || spent < -0.5 { continue }
-        let text = if f.len() > 4 && f[4].len() > 0 { f[4].clone() } else { "query senza testo (queryid ${f[1]})" }
+        let inline_text = if f.len() > 4 && f[4].len() > 0 { f[4].clone() } else { "" }
+        let resolved = if inline_text.len() > 0 { inline_text } else { texts.get_cloned(f[1].clone()) ?? "" }
+        if resolved == "-" { continue }
+        let text = if resolved.len() > 0 { resolved.clone() } else { "query senza testo (queryid ${f[1]})" }
         let one = query_sum(text, calls - before.calls, if spent > 0.0 { spent } else { 0.0 })
-        if f.len() <= 4 || f[4].len() == 0 {
+        if resolved.len() == 0 {
             one.identity = "queryid ${f[1]}"
             one.title = text
         }

@@ -10,7 +10,7 @@ This is an independent project, not part of Blood. It was written with AI assist
 
 | Source (`kind`) | How | What you get |
 |---|---|---|
-| `postgres` | `pg_stat_statements` deltas, `pg_stat_activity`, `pg_blocking_pids`, `pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_stat_database`, `pg_stat_replication` | slow queries, connection pressure, live blocking locks & idle-in-tx sessions, stale statistics, dead-tuple bloat, XID wraparound age, unused indexes (`>= 16 MB` after 24h uptime), low buffer cache hit ratio, replication lag |
+| `postgres` | `pg_stat_statements` deltas, `pg_stat_activity`, `pg_blocking_pids`, `pg_stat_user_tables`, `pg_stat_user_indexes`, `pg_stat_database`, `pg_stat_replication` | slow queries, connection pressure, live blocking locks & idle-in-tx sessions (a snapshot exporter of a backup only after 3 hours), stale statistics, dead-tuple bloat, XID wraparound age, unused indexes (`>= 16 MB` after 24h uptime), low buffer cache hit ratio, replication lag |
 | `mysql` | `performance_schema.events_statements_summary_by_digest`, `Threads_connected` | slow query deltas and connection pressure (MySQL / MariaDB) |
 | `clickhouse` | `system.query_log` of the window | slow queries with exact p95 and max |
 | `mongo` | "Slow query" lines of `docker logs` | shapes of slow operations (field names only, never values) + optional connections |
