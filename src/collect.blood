@@ -224,7 +224,7 @@ where backend_type = 'client backend' and pid <> pg_backend_pid()
 having count(*) > 0;
 select /* tardigrade */ 'L', 'idle_tx', count(*)::text,
   round(max(extract(epoch from now() - xact_start) * 1000)::numeric, 1)::text,
-  left(regexp_replace(coalesce(max(query), ''), '[\t\n\r]+', ' ', 'g'), 1200)
+  left(regexp_replace(coalesce((array_agg(query order by xact_start asc nulls last, pid asc))[1], ''), '[\t\n\r]+', ' ', 'g'), 1200)
 from pg_stat_activity
 where backend_type = 'client backend' and pid <> pg_backend_pid()
   and state like 'idle in transaction%'
