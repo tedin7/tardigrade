@@ -1,5 +1,7 @@
 # tardigrade
 
+[![BloodPkg](https://bloodpkg.org/badge/tedin7/tardigrade.svg)](https://bloodpkg.org/pkg/tedin7/tardigrade/)
+
 Finds the slow queries and slow pages of your sites before they become errors. Written in [Blood](https://github.com/anomalyco/blood).
 
 One run reads every host at once over ssh, **read only**, and writes one JSON file that a dashboard can show. Run it from a timer every 10 minutes. It installs nothing on the hosts.
