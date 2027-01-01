@@ -1,0 +1,30 @@
+# tardigrade
+
+> Agentless, read-only SSH slow-query and HTTP p95 observer written in pure Blood (`0 MB` target-host agent).
+
+- Repository: https://github.com/tedin7/tardigrade
+- Docs / Site: https://tedin7.github.io/tardigrade/
+- License: MIT
+- Version: 0.2.2
+- Entry: `tardigrade.main`
+- Capabilities: `[.Env, .Fs, .Stdio, .Process, .Clock]`
+
+## Key Files
+
+- `README.md`: Overview, supported sources (`postgres`, `mysql`, `clickhouse`, `mongo`, `redis`, `pagine`), thresholds, privacy guarantees, and benchmarks.
+- `JOIN.md`: Contributor and coding-agent onboarding checklist.
+- `docs/ROADMAP.md`: Planned features and known limits.
+- `src/main.blood`: CLI argument parsing (`--config`, `--out`, `--state`, `--format`, `--prom-out`, `--html-out`, `--show`, `--bench-logs`, `--bench-sql`).
+- `src/config.blood`: JSON config parser and validation.
+- `src/judge.blood`: `Thresholds`, `State`, `Verdict`, and alerting rules.
+- `src/export.blood`: `render_prom`, `render_markdown`, `render_html`, `html_esc`.
+- `src/scrub.blood`, `src/routes.blood`: SQL literal scrubbing and PII-safe route normalization.
+- `skills/tardigrade/SKILL.md`: Agent skill guide.
+
+## Verify
+
+```sh
+blood check --all-errors
+blood lint
+BLOOD_NO_VERDICT_CACHE=1 blood test
+```

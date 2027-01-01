@@ -1,10 +1,36 @@
+[![tardigrade — Read-only SSH slow-query and HTTP p95 observer in pure Blood](site/headline.png)](https://tedin7.github.io/tardigrade/)
+
 # tardigrade
+
+[![CI](https://github.com/tedin7/tardigrade/actions/workflows/ci.yml/badge.svg)](https://github.com/tedin7/tardigrade/actions/workflows/ci.yml)
+
+[Live Site](https://tedin7.github.io/tardigrade/) · [Roadmap](docs/ROADMAP.md) · [Join with an agent](JOIN.md) · [Contributing](CONTRIBUTING.md) · [Skill](skills/tardigrade/SKILL.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md) · [llms.txt](llms.txt)
 
 Finds the slow queries and slow pages of your sites before they become errors. Written in [Blood](https://github.com/anomalyco/blood).
 
 One run reads every host at once over ssh, **read only**, and writes one JSON file that a dashboard can show. Run it from a timer every 10 minutes. It installs nothing on the hosts.
 
 This is an independent project, not part of Blood. It was written with AI assistance.
+
+## You need | You write
+
+| You need | You write |
+|---|---|
+| Fleet scan to JSON + &lt;2 MB state | `./tardigrade --config config.json` |
+| Prometheus + XSS-safe HTML export | `./tardigrade --config config.json --prom-out metrics.prom --html-out report.html` |
+| Markdown digest to stdout | `./tardigrade --config config.json --format markdown` |
+| Dry-run remote SSH script | `./tardigrade --config config.json --show web-1` |
+| Built-in SQL / Nginx benchmarks | `./tardigrade --bench-sql sql_200k.log` / `--bench-logs nginx_1m.log` |
+
+### Agent Skill & Help Build It
+
+```sh
+npx skills add tedin7/tardigrade
+```
+
+```text
+Clone https://github.com/tedin7/tardigrade, read JOIN.md, docs/ROADMAP.md, and llms.txt, pick an open good first issue, preserve read-only SSH and PII redaction invariants, run blood check --all-errors && blood lint && BLOOD_NO_VERDICT_CACHE=1 blood test, and open a PR.
+```
 
 ## What it reads
 
