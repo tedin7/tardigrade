@@ -37,8 +37,17 @@ pub fn window_of(memory: SourceMemory, now: i64) -> i64 {
 const HEADER: str = r#"S() { printf '\036S %s\n' "$1"; }
 E() { printf '\036E %s %s\n' "$1" "$2"; }
 up() { [ "$(timeout 5 docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" = true ] || exit 90; }
-PSQL='U="${POSTGRES_USER:-postgres}"; D="${1:-${POSTGRES_DB:-$U}}"; PGOPTIONS="-c statement_timeout=5000 -c default_transaction_read_only=on" exec psql -X -q -At -v ON_ERROR_STOP=1 -F "$(printf "\t")" -U "$U" -d "$D"'
-pg() { timeout 20 docker exec -i "$1" sh -c "$PSQL" sh "$2"; }
+pg() (
+  u=$(timeout 5 docker exec "$1" printenv POSTGRES_USER 2>/dev/null)
+  [ -n "$u" ] || u=postgres
+  d="$2"
+  if [ -z "$d" ]; then
+    d=$(timeout 5 docker exec "$1" printenv POSTGRES_DB 2>/dev/null)
+    [ -n "$d" ] || d="$u"
+  fi
+  tab=$(printf '\t')
+  timeout 20 docker exec -i "$1" env 'PGOPTIONS=-c statement_timeout=5000 -c default_transaction_read_only=on' psql -X -q -At -v ON_ERROR_STOP=1 -F "$tab" -U "$u" -d "$d"
+)
 "#
 
 /// The script for `host`. Source `i` writes between the marks `S i` and `E i <exit status>`.
@@ -189,14 +198,28 @@ priv fn push_postgres(mut script: str, box: str, memory: SourceMemory, limits: T
 }
 
 priv fn push_mysql(mut script: str, box: str) {
-    script.push("timeout 8 docker exec -i ${box} sh -c '")
-    script.push(r#"BIN=$(command -v mariadb || command -v mysql) || exit 5; "#)
-    script.push(r#"U="${MYSQL_USER:-root}"; P="${MYSQL_ROOT_PASSWORD:-${MYSQL_PASSWORD:-}}"; "#)
-    script.push(r#"if [ -n "$P" ]; then MYSQL_PWD="$P" exec "$BIN" -N -B -u "$U"; else exec "$BIN" -N -B -u "$U"; fi"#)
-    script.push("' <<'SQL'\n")
+    script.push("my_box='${box}'\n")
+    script.push(MYSQL_EXEC)
     script.push(MYSQL_QUERY)
     script.push("SQL\n")
 }
+
+const MYSQL_EXEC: str = r#"(
+  bin=""
+  if timeout 5 docker exec "$my_box" mariadb --version >/dev/null 2>&1; then bin=mariadb
+  elif timeout 5 docker exec "$my_box" mysql --version >/dev/null 2>&1; then bin=mysql
+  else exit 5; fi
+  u=$(timeout 5 docker exec "$my_box" printenv MYSQL_USER 2>/dev/null)
+  [ -n "$u" ] || u=root
+  p=$(timeout 5 docker exec "$my_box" printenv MYSQL_ROOT_PASSWORD 2>/dev/null)
+  [ -n "$p" ] || p=$(timeout 5 docker exec "$my_box" printenv MYSQL_PASSWORD 2>/dev/null)
+  if [ -n "$p" ]; then
+    MYSQL_PWD="$p" timeout 8 docker exec -i -e MYSQL_PWD "$my_box" "$bin" -N -B -u "$u"
+  else
+    timeout 8 docker exec -i "$my_box" "$bin" -N -B -u "$u"
+  fi
+) <<'SQL'
+"#
 
 const MYSQL_QUERY: str = r#"SELECT 'C', (SELECT VARIABLE_VALUE FROM performance_schema.global_status WHERE VARIABLE_NAME = 'Threads_connected'),
   (SELECT VARIABLE_VALUE FROM performance_schema.global_variables WHERE VARIABLE_NAME = 'max_connections');
@@ -284,22 +307,99 @@ const MONGO_CONNECTIONS: str = r#"const c = db.serverStatus().connections; print
 /// status: one that failed or was cut off stops the source, and the next run reads the same bytes again.
 const READ_LOG: str = r#"D() { if [ -n "$C" ]; then timeout 8 docker exec "$C" "$@"; else timeout 8 "$@"; fi; }
 part() {
-  { D sh -c '[ -r "$1" ] && tail -c "+$2" "$1" | head -c "$3"' sh "$1" "$2" "$3"; printf '\ntardigrade-status %s\n' "$?"; } | LC_ALL=C awk -v part="$4" -v at="$(($2 - 1))" -v want="$3" "$LOG"
+  if D test -r "$1"; then
+    {
+      exec 3>&1
+      st=$(
+        exec 4>&1
+        { D tail -c "+$2" "$1" 4>&-; printf '%s\n' "$?" >&4; } | head -c "$3" >&3 4>&-
+      )
+      exec 3>&-
+      [ -n "$st" ] || st=0
+      [ "$st" != 141 ] || st=0
+      printf '\ntardigrade-status %s\n' "$st"
+    } | LC_ALL=C awk -v part="$4" -v at="$(($2 - 1))" -v want="$3" "$LOG"
+  else
+    st=$?
+    printf '\ntardigrade-status %s\n' "$st" | LC_ALL=C awk -v part="$4" -v at="$(($2 - 1))" -v want="$3" "$LOG"
+  fi
 }
-cur=$(D sh -c "ls -t $P 2>/dev/null | head -n 1") || exit $?; [ -n "$cur" ] || exit 4
-seen=$(D stat -c '%i %s' "$cur") || exit $?
+newest_match() {
+  case "$1" in
+    *'*'*)
+      dir="${1%/*}"; [ -n "$dir" ] || dir=/; [ "$dir" != "$1" ] || dir=.
+      pat="${1##*/}"
+      case "$dir" in
+        *'*'*)
+          pfx="$dir"
+          while :; do
+            case "$pfx" in *'*'*) pfx="${pfx%/*}"; [ -n "$pfx" ] || { pfx=/; break; } ;; *) break ;; esac
+          done
+          best=""; best_t=-1
+          for f in $(D find "$pfx" -type f -path "$1" 2>/dev/null); do
+            t=$(D stat -c '%Y' -- "$f" 2>/dev/null) || continue
+            [ "$t" -gt "$best_t" ] && { best="$f"; best_t="$t"; }
+          done
+          [ -n "$best" ] && printf '%s\n' "$best"
+          ;;
+        *)
+          D ls -t1 -- "$dir" 2>/dev/null | while IFS= read -r name; do
+            case "$name" in $pat) printf '%s/%s\n' "${dir%/}" "$name"; break ;; esac
+          done
+          ;;
+      esac
+      ;;
+    *)
+      D test -e "$1" 2>/dev/null && printf '%s\n' "$1"
+      ;;
+  esac
+}
+inodes_match() {
+  case "$1" in
+    *'*'*)
+      dir="${1%/*}"; [ -n "$dir" ] || dir=/; [ "$dir" != "$1" ] || dir=.
+      pat="${1##*/}"
+      case "$dir" in
+        *'*'*)
+          pfx="$dir"
+          while :; do
+            case "$pfx" in *'*'*) pfx="${pfx%/*}"; [ -n "$pfx" ] || { pfx=/; break; } ;; *) break ;; esac
+          done
+          for f in $(D find "$pfx" -type f \( -path "$1" -o -path "$1.1" \) 2>/dev/null); do
+            i=$(D stat -c '%i' -- "$f" 2>/dev/null) || continue
+            printf '%s %s\n' "$i" "$f"
+          done
+          ;;
+        *)
+          D ls -i1 -- "$dir" 2>/dev/null | while read -r i n; do
+            case "$n" in $pat|$pat.1) printf '%s %s/%s\n' "$i" "${dir%/}" "$n" ;; esac
+          done
+          ;;
+      esac
+      ;;
+    *)
+      D ls -i -- "$1" "$1.1" 2>/dev/null || true
+      ;;
+  esac
+}
+cur=$(newest_match "$P") || exit $?; [ -n "$cur" ] || exit 4
+seen=$(D stat -c '%i %s' -- "$cur") || exit $?
 ino=${seen% *}; size=${seen#* }
 from=0
 if [ "$ino" = "$PI" ] && [ "$size" -ge "$PO" ]; then from=$PO
 elif [ -n "$PI" ]; then
-  list=$(D sh -c "ls -i $P $P.1 2>/dev/null; true") || exit $?
+  list=$(inodes_match "$P") || exit $?
   old=$(printf '%s\n' "$list" | awk -v i="$PI" '$1 == i { print $2; exit }')
   # The same file but shorter: it was copied aside and emptied, so the rest is in the copy.
   if [ "$old" = "$cur" ]; then
-    old=$(D sh -c '[ -f "$1.1" ] && [ "$(stat -c %s "$1.1")" -ge "$2" ] && echo "$1.1"; true' sh "$cur" "$PO") || exit $?
+    old=""
+    if D test -f "$cur.1" 2>/dev/null; then
+      csize=$(D stat -c '%s' -- "$cur.1" 2>/dev/null)
+      [ -n "$csize" ] && [ "$csize" -ge "$PO" ] && old="$cur.1"
+    fi
   fi
   if [ -n "$old" ]; then
-    osize=$(D stat -c '%s' "$old") || exit $?
+    osize=$(D stat -c '%s' -- "$old") || exit $?
     at=$PO
     [ $((osize - at)) -le 16777216 ] || { at=$((osize - 16777216)); printf 'V\n'; }
     [ "$osize" -le "$at" ] || part "$old" $((at + 1)) $((osize - at)) old || exit $?
