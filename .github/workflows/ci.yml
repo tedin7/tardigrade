@@ -15,14 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install Blood 0.0.28
+      - name: Install Blood 0.0.30
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.blood/toolchains/v0.0.28" "$HOME/.blood/bin"
-          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  /tmp/blood.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.28"
-          ln -sfn "toolchains/v0.0.28" "$HOME/.blood/default"
+          mkdir -p "$HOME/.blood/toolchains/v0.0.30" "$HOME/.blood/bin"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz" -o /tmp/blood.tar.gz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  /tmp/blood.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/blood.tar.gz -C "$HOME/.blood/toolchains/v0.0.30"
+          ln -sfn "toolchains/v0.0.30" "$HOME/.blood/default"
           ln -sfn ../default/blood "$HOME/.blood/bin/blood"
           ln -sfn ../default/blood-dev "$HOME/.blood/bin/blood-dev"
           rm -f /tmp/blood.tar.gz
