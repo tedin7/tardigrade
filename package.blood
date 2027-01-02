@@ -2,6 +2,7 @@
 Package {
     name: "tardigrade"
     version: "0.2.2"
+    toolchain: "0.0.30"
     src: "src"
     entry: "tardigrade.main"
     caps: [.Env, .Fs, .Stdio, .Process, .Clock]

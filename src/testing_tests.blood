@@ -5,7 +5,7 @@ priv fn config_of(text: str) -> Config {
     match (try parse_config(text)) {
         .Ok(config) => config,
         .Err(e) => {
-            dbg(e.text)
+            let _ = e.text
             assert false
             Config { hosts: [] }
         },
